@@ -10,6 +10,7 @@ from app.api import (
     app_focus,
     app_habits,
     app_insights,
+    app_membership,
     app_notifications,
     app_oauth,
     app_password,
@@ -35,5 +36,6 @@ api_router.include_router(app_insights.router)
 api_router.include_router(app_habits.router)
 api_router.include_router(app_focus.router)
 api_router.include_router(app_feedback.router)
+api_router.include_router(app_membership.router)
 api_router.include_router(app_assistant.router)
 api_router.include_router(admin.router)

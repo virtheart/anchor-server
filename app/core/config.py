@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     deepseek_model: str = "deepseek-chat"
     deepseek_timeout_seconds: float = 30.0
     assistant_daily_limit: int = 60
+    assistant_pro_daily_limit: int = 200
 
     database_url: str
     redis_url: str

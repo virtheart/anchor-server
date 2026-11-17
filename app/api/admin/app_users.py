@@ -20,6 +20,7 @@ from app.models.assistant import AssistantUsage
 from app.models.feedback import AppFeedback
 from app.models.focus import FocusSession
 from app.models.habit import Habit, HabitCheckIn
+from app.models.membership import AppUserMembership
 from app.models.notification import Notification
 from app.models.sharing import ProjectMember
 from app.models.task import Project, Task
@@ -123,8 +124,16 @@ class AppUserFeedbackItem(BaseModel):
     resolved_at: datetime | None
 
 
+class AppUserMembershipSummary(BaseModel):
+    plan: str
+    active: bool
+    source: str
+    expires_at: datetime
+
+
 class AppUserDetail(AppUserListItem):
     profile: AppUserProfileSummary | None
+    membership: AppUserMembershipSummary | None
     stats: AppUserStats
     recent_sessions: list[AppUserSessionItem]
     recent_feedback: list[AppUserFeedbackItem]
@@ -326,6 +335,7 @@ async def get_app_user_detail(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
 
     profile = await db.get(AppUserProfile, user.id)
+    membership = await db.get(AppUserMembership, user.id)
     now = datetime.now(UTC)
     since = now - timedelta(days=30)
     today = now.date()
@@ -458,6 +468,16 @@ async def get_app_user_detail(
                 onboarding_completed_at=profile.onboarding_completed_at,
             )
             if profile is not None
+            else None
+        ),
+        membership=(
+            AppUserMembershipSummary(
+                plan=membership.plan,
+                active=membership.expires_at > now,
+                source=membership.source,
+                expires_at=membership.expires_at,
+            )
+            if membership is not None
             else None
         ),
         stats=stats,

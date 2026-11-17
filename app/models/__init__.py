@@ -6,6 +6,11 @@ from app.models.email import EmailOutbox
 from app.models.feedback import AppFeedback
 from app.models.focus import FocusSession
 from app.models.habit import Habit, HabitCheckIn
+from app.models.membership import (
+    AppUserMembership,
+    MembershipRedemption,
+    RedemptionCode,
+)
 from app.models.notification import Notification
 from app.models.settings import AppSetting
 from app.models.sharing import ProjectInvitation, ProjectMember
@@ -19,6 +24,7 @@ __all__ = [
     "AppSetting",
     "AppUser",
     "AppUserIdentity",
+    "AppUserMembership",
     "AppUserProfile",
     "AppUserSession",
     "AssistantUsage",
@@ -26,11 +32,13 @@ __all__ = [
     "FocusSession",
     "Habit",
     "HabitCheckIn",
+    "MembershipRedemption",
     "Notification",
     "Project",
     "ProjectInvitation",
     "ProjectMember",
     "ProjectSection",
+    "RedemptionCode",
     "Task",
     "TaskActivity",
     "TaskAttachment",

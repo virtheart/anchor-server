@@ -13,6 +13,7 @@ from app.core.db import get_session
 from app.core.redis import redis
 from app.models.assistant import AssistantUsage
 from app.services import assistant as assistant_service
+from app.services import membership as membership_service
 
 router = APIRouter(prefix="/app/assistant", tags=["app-assistant"])
 
@@ -118,7 +119,9 @@ class RebalanceOut(BaseModel):
     source: AssistantSource
 
 
-async def _consume_quota(user_id: UUID, kind: str, day: Date) -> None:
+async def _consume_quota(
+    db: AsyncSession, user_id: UUID, kind: str, day: Date
+) -> None:
     key = f"assistant:{kind}:{user_id}:{day.isoformat()}"
     try:
         count = await redis.incr(key)
@@ -126,10 +129,11 @@ async def _consume_quota(user_id: UUID, kind: str, day: Date) -> None:
             await redis.expire(key, 60 * 60 * 48)
     except Exception:
         return
-    if count > settings.assistant_daily_limit:
+    limit = await membership_service.assistant_limit_for_user(db, user_id)
+    if count > limit:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="今天的 AI 助手次数已用完，请明天再试",
+            detail="今天的 AI 助手次数已用完，Pro 会员每日额度更高",
         )
 
 
@@ -160,7 +164,7 @@ async def create_plan(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> PlanOut:
     day = payload.date or Date.today()
-    await _consume_quota(auth.user.id, "plan", day)
+    await _consume_quota(db, auth.user.id, "plan", day)
     started = perf_counter()
     result = await assistant_service.generate_plan(db, auth.user.id, day)
     await _record_usage(
@@ -193,7 +197,7 @@ async def create_chat(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> ChatOut:
-    await _consume_quota(auth.user.id, "chat", Date.today())
+    await _consume_quota(db, auth.user.id, "chat", Date.today())
     started = perf_counter()
     reply, actions, source = await assistant_service.chat(
         db,
@@ -220,7 +224,7 @@ async def create_breakdown(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> BreakdownOut:
-    await _consume_quota(auth.user.id, "breakdown", Date.today())
+    await _consume_quota(db, auth.user.id, "breakdown", Date.today())
     started = perf_counter()
     try:
         summary, steps, source, task = await assistant_service.breakdown(
@@ -257,7 +261,7 @@ async def create_brain_dump(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> BrainDumpOut:
-    await _consume_quota(auth.user.id, "brain_dump", Date.today())
+    await _consume_quota(db, auth.user.id, "brain_dump", Date.today())
     started = perf_counter()
     tasks, source = await assistant_service.brain_dump(db, auth.user.id, payload.text)
     await _record_usage(
@@ -278,7 +282,7 @@ async def create_rebalance(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> RebalanceOut:
-    await _consume_quota(auth.user.id, "rebalance", Date.today())
+    await _consume_quota(db, auth.user.id, "rebalance", Date.today())
     started = perf_counter()
     summary, moves, source = await assistant_service.rebalance(db, auth.user.id)
     await _record_usage(

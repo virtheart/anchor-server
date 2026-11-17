@@ -7,6 +7,7 @@ from app.api.admin import (
     auth_settings,
     email_settings,
     feedback,
+    membership,
     metrics,
     oauth_settings,
     overview,
@@ -21,6 +22,7 @@ router.include_router(sms_settings.router)
 router.include_router(oauth_settings.router)
 router.include_router(app_users.router)
 router.include_router(feedback.router)
+router.include_router(membership.router)
 router.include_router(assistant_usage.router)
 router.include_router(overview.router)
 router.include_router(metrics.router)
