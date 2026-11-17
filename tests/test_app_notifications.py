@@ -258,7 +258,7 @@ async def test_habit_reminder_scheduler_creates_and_dedupes(
     make_user: Callable[[], Awaitable[NotifyUser]],
 ) -> None:
     user = await make_user()
-    await _add_profile(user.id)
+    await _add_profile(user.id, quiet_hours_enabled=False)
     zone = ZoneInfo("Asia/Shanghai")
     now = datetime.now(UTC)
     reminder = (now.astimezone(zone) - timedelta(minutes=5)).time().replace(second=0, microsecond=0)
@@ -401,6 +401,31 @@ async def test_task_reminder_respects_quiet_hours(
     assert task.status_code == 200, task.text
     remind_at = datetime.fromisoformat(task.json()["remind_at"])
     assert remind_at == datetime.combine(tomorrow, time(23, 0), tzinfo=zone).astimezone(UTC)
+
+
+async def test_task_reminder_clamps_past_advance_to_scheduled_time(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    zone = ZoneInfo("Asia/Shanghai")
+    target = (datetime.now(zone) + timedelta(minutes=5)).replace(
+        second=0, microsecond=0
+    )
+
+    response = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "五分钟后的提醒",
+            "scheduled_on": target.date().isoformat(),
+            "scheduled_time": target.strftime("%H:%M"),
+            "reminder": "ten_minutes_before",
+        },
+    )
+    assert response.status_code == 201, response.text
+    remind_at = datetime.fromisoformat(response.json()["remind_at"])
+    assert remind_at == target.astimezone(UTC)
 
 
 async def test_habit_reminder_respects_quiet_hours(

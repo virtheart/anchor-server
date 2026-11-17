@@ -137,7 +137,7 @@ class AppUserProfile(Base):
         nullable=False, server_default=text("true")
     )
     quiet_hours_enabled: Mapped[bool] = mapped_column(
-        nullable=False, server_default=text("true")
+        nullable=False, server_default=text("false")
     )
     quiet_hours_start: Mapped[time] = mapped_column(
         Time, nullable=False, server_default=text("'22:00:00'")
