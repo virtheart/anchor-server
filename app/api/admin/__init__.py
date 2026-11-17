@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.admin import (
+    alipay_settings,
     app_users,
     assistant_usage,
     auth,
@@ -21,6 +22,7 @@ router.include_router(auth_settings.router)
 router.include_router(email_settings.router)
 router.include_router(sms_settings.router)
 router.include_router(oauth_settings.router)
+router.include_router(alipay_settings.router)
 router.include_router(app_users.router)
 router.include_router(feedback.router)
 router.include_router(membership.router)
