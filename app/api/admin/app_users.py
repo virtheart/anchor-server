@@ -1,9 +1,9 @@
-from datetime import UTC, datetime
-from typing import Annotated, Literal
+from datetime import UTC, datetime, time, timedelta
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,7 +15,14 @@ from app.api.admin.dependencies import (
     require_roles,
 )
 from app.core.db import get_session
-from app.models.app_user import AppUser, AppUserSession
+from app.models.app_user import AppUser, AppUserProfile, AppUserSession
+from app.models.assistant import AssistantUsage
+from app.models.feedback import AppFeedback
+from app.models.focus import FocusSession
+from app.models.habit import Habit, HabitCheckIn
+from app.models.notification import Notification
+from app.models.sharing import ProjectMember
+from app.models.task import Project, Task
 from app.services.audit import record_audit
 
 router = APIRouter(prefix="/app-users", tags=["admin-app-users"])
@@ -42,6 +49,75 @@ class AppUserList(BaseModel):
 
 class AppUserStatusUpdate(BaseModel):
     status: Literal["active", "disabled"]
+
+
+_READERS = require_roles("superadmin", "admin", "support", "analyst")
+
+
+class AppUserProfileSummary(BaseModel):
+    age: int
+    gender: str
+    focus_areas: list[str]
+    work_start: time
+    work_end: time
+    energy_peak: str
+    timezone: str
+    notifications_opt_in: bool
+    task_reminders_enabled: bool
+    habit_reminders_enabled: bool
+    project_activity_enabled: bool
+    onboarding_completed_at: datetime | None
+
+
+class AppUserStats(BaseModel):
+    tasks_total: int
+    tasks_open: int
+    tasks_completed: int
+    projects_owned: int
+    projects_shared: int
+    habits_active: int
+    habit_checkins_30d: int
+    focus_sessions_30d: int
+    focus_minutes_30d: int
+    notifications_unread: int
+    feedback_total: int
+    assistant_calls_30d: int
+
+
+class AppUserSessionItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    device_name: str | None
+    ip: str | None
+    created_at: datetime
+    last_seen_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
+
+    @field_validator("ip", mode="before")
+    @classmethod
+    def stringify_ip(cls, value: Any) -> str | None:
+        return str(value) if value is not None else None
+
+
+class AppUserFeedbackItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    category: str
+    status: str
+    content: str
+    admin_note: str | None
+    created_at: datetime
+    resolved_at: datetime | None
+
+
+class AppUserDetail(AppUserListItem):
+    profile: AppUserProfileSummary | None
+    stats: AppUserStats
+    recent_sessions: list[AppUserSessionItem]
+    recent_feedback: list[AppUserFeedbackItem]
 
 
 async def _active_session_count(db: AsyncSession, user_id: UUID) -> int:
@@ -223,3 +299,152 @@ async def revoke_app_user_sessions(
     )
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+async def _scalar(db: AsyncSession, statement: Any) -> int:
+    return int((await db.execute(statement)).scalar_one())
+
+
+@router.get("/{user_id}", response_model=AppUserDetail)
+async def get_app_user_detail(
+    user_id: UUID,
+    _auth: Annotated[AdminAuth, Depends(_READERS)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> AppUserDetail:
+    user = await db.get(AppUser, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+
+    profile = await db.get(AppUserProfile, user.id)
+    now = datetime.now(UTC)
+    since = now - timedelta(days=30)
+    today = now.date()
+
+    active_task = (Task.app_user_id == user.id, Task.deleted_at.is_(None))
+    stats = AppUserStats(
+        tasks_total=await _scalar(
+            db, select(func.count()).select_from(Task).where(*active_task)
+        ),
+        tasks_open=await _scalar(
+            db,
+            select(func.count())
+            .select_from(Task)
+            .where(*active_task, Task.completed_at.is_(None)),
+        ),
+        tasks_completed=await _scalar(
+            db,
+            select(func.count())
+            .select_from(Task)
+            .where(*active_task, Task.completed_at.is_not(None)),
+        ),
+        projects_owned=await _scalar(
+            db,
+            select(func.count())
+            .select_from(Project)
+            .where(Project.app_user_id == user.id, Project.deleted_at.is_(None)),
+        ),
+        projects_shared=await _scalar(
+            db,
+            select(func.count(func.distinct(ProjectMember.project_id))).where(
+                ProjectMember.app_user_id == user.id
+            ),
+        ),
+        habits_active=await _scalar(
+            db,
+            select(func.count())
+            .select_from(Habit)
+            .where(Habit.app_user_id == user.id, Habit.deleted_at.is_(None)),
+        ),
+        habit_checkins_30d=await _scalar(
+            db,
+            select(func.count())
+            .select_from(HabitCheckIn)
+            .where(
+                HabitCheckIn.app_user_id == user.id,
+                HabitCheckIn.local_date >= today - timedelta(days=29),
+            ),
+        ),
+        focus_sessions_30d=await _scalar(
+            db,
+            select(func.count())
+            .select_from(FocusSession)
+            .where(FocusSession.app_user_id == user.id, FocusSession.completed_at >= since),
+        ),
+        focus_minutes_30d=await _scalar(
+            db,
+            select(func.coalesce(func.sum(FocusSession.minutes), 0)).where(
+                FocusSession.app_user_id == user.id, FocusSession.completed_at >= since
+            ),
+        ),
+        notifications_unread=await _scalar(
+            db,
+            select(func.count())
+            .select_from(Notification)
+            .where(Notification.app_user_id == user.id, Notification.read_at.is_(None)),
+        ),
+        feedback_total=await _scalar(
+            db,
+            select(func.count())
+            .select_from(AppFeedback)
+            .where(AppFeedback.app_user_id == user.id),
+        ),
+        assistant_calls_30d=await _scalar(
+            db,
+            select(func.count())
+            .select_from(AssistantUsage)
+            .where(
+                AssistantUsage.app_user_id == user.id,
+                AssistantUsage.created_at >= since,
+            ),
+        ),
+    )
+
+    session_rows = await db.execute(
+        select(AppUserSession)
+        .where(AppUserSession.app_user_id == user.id)
+        .order_by(AppUserSession.created_at.desc())
+        .limit(5)
+    )
+    feedback_rows = await db.execute(
+        select(AppFeedback)
+        .where(AppFeedback.app_user_id == user.id)
+        .order_by(AppFeedback.created_at.desc())
+        .limit(5)
+    )
+
+    return AppUserDetail(
+        id=user.id,
+        phone=user.phone,
+        email=user.email,
+        display_name=user.display_name,
+        avatar_url=user.avatar_url,
+        status=user.status,
+        last_login_at=user.last_login_at,
+        created_at=user.created_at,
+        active_sessions=await _active_session_count(db, user.id),
+        profile=(
+            AppUserProfileSummary(
+                age=profile.age,
+                gender=profile.gender,
+                focus_areas=list(profile.focus_areas),
+                work_start=profile.work_start,
+                work_end=profile.work_end,
+                energy_peak=profile.energy_peak,
+                timezone=profile.timezone,
+                notifications_opt_in=profile.notifications_opt_in,
+                task_reminders_enabled=profile.task_reminders_enabled,
+                habit_reminders_enabled=profile.habit_reminders_enabled,
+                project_activity_enabled=profile.project_activity_enabled,
+                onboarding_completed_at=profile.onboarding_completed_at,
+            )
+            if profile is not None
+            else None
+        ),
+        stats=stats,
+        recent_sessions=[
+            AppUserSessionItem.model_validate(item) for item in session_rows.scalars()
+        ],
+        recent_feedback=[
+            AppUserFeedbackItem.model_validate(item) for item in feedback_rows.scalars()
+        ],
+    )

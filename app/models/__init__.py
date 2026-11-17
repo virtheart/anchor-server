@@ -3,6 +3,7 @@ from app.models.app_user import AppUser, AppUserIdentity, AppUserProfile, AppUse
 from app.models.assistant import AssistantUsage
 from app.models.collaboration import TaskActivity, TaskAttachment, TaskComment
 from app.models.email import EmailOutbox
+from app.models.feedback import AppFeedback
 from app.models.focus import FocusSession
 from app.models.habit import Habit, HabitCheckIn
 from app.models.notification import Notification
@@ -14,6 +15,7 @@ __all__ = [
     "AdminAuditLog",
     "AdminSession",
     "AdminUser",
+    "AppFeedback",
     "AppSetting",
     "AppUser",
     "AppUserIdentity",

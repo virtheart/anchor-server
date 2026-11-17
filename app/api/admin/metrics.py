@@ -90,6 +90,36 @@ class MetricsResponse(BaseModel):
     cohorts: list[CohortRow]
 
 
+class FunnelStep(BaseModel):
+    key: str
+    count: int
+    rate: float | None
+
+
+class FunnelTotals(BaseModel):
+    signup: int
+    onboarding: int
+    first_task: int
+    first_completion: int
+    first_focus: int
+    assistant_used: int
+
+
+class FunnelDaily(BaseModel):
+    date: date
+    signup: int
+    onboarding: int
+    first_task: int
+    first_completion: int
+
+
+class FunnelResponse(BaseModel):
+    range: MetricRange
+    totals: FunnelTotals
+    steps: list[FunnelStep]
+    daily: list[FunnelDaily]
+
+
 def _bucket(eligible: int, retained: int) -> RetentionBucket:
     return RetentionBucket(
         eligible=eligible,
@@ -296,4 +326,127 @@ async def metrics(
             d30=_bucket(eligible["d30"], retained["d30"]),
         ),
         cohorts=cohorts,
+    )
+
+
+def _rate(count: int, signup: int) -> float | None:
+    return round(count / signup, 4) if signup else None
+
+
+@router.get("/metrics/funnel", response_model=FunnelResponse)
+async def metrics_funnel(
+    _auth: Annotated[AdminAuth, Depends(get_current_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    days: Annotated[int, Query(ge=1, le=180)] = 30,
+) -> FunnelResponse:
+    tz = ZoneInfo(METRICS_TIMEZONE)
+    end = datetime.now(tz).date()
+    start = end - timedelta(days=days - 1)
+    params = {"tz": METRICS_TIMEZONE, "start": start, "end": end}
+
+    rows = (
+        await db.execute(
+            text(
+                """
+                WITH cohort AS (
+                    SELECT id, (created_at AT TIME ZONE :tz)::date AS day
+                    FROM app_users
+                    WHERE (created_at AT TIME ZONE :tz)::date BETWEEN :start AND :end
+                )
+                SELECT c.day,
+                       count(*) AS signup,
+                       count(*) FILTER (
+                           WHERE EXISTS (
+                               SELECT 1 FROM app_user_profiles p
+                               WHERE p.app_user_id = c.id
+                                 AND p.onboarding_completed_at IS NOT NULL
+                           )
+                       ) AS onboarding,
+                       count(*) FILTER (
+                           WHERE EXISTS (
+                               SELECT 1 FROM tasks t
+                               WHERE t.app_user_id = c.id AND t.deleted_at IS NULL
+                           )
+                       ) AS first_task,
+                       count(*) FILTER (
+                           WHERE EXISTS (
+                               SELECT 1 FROM tasks t
+                               WHERE t.app_user_id = c.id
+                                 AND t.deleted_at IS NULL
+                                 AND t.completed_at IS NOT NULL
+                           )
+                       ) AS first_completion,
+                       count(*) FILTER (
+                           WHERE EXISTS (
+                               SELECT 1 FROM focus_sessions f
+                               WHERE f.app_user_id = c.id
+                           )
+                       ) AS first_focus,
+                       count(*) FILTER (
+                           WHERE EXISTS (
+                               SELECT 1 FROM assistant_usage a
+                               WHERE a.app_user_id = c.id
+                           )
+                       ) AS assistant_used
+                FROM cohort c
+                GROUP BY c.day
+                ORDER BY c.day
+                """
+            ),
+            params,
+        )
+    ).all()
+
+    daily = [
+        FunnelDaily(
+            date=row.day,
+            signup=row.signup,
+            onboarding=row.onboarding,
+            first_task=row.first_task,
+            first_completion=row.first_completion,
+        )
+        for row in rows
+    ]
+    totals = FunnelTotals(
+        signup=sum(row.signup for row in rows),
+        onboarding=sum(row.onboarding for row in rows),
+        first_task=sum(row.first_task for row in rows),
+        first_completion=sum(row.first_completion for row in rows),
+        first_focus=sum(row.first_focus for row in rows),
+        assistant_used=sum(row.assistant_used for row in rows),
+    )
+    steps = [
+        FunnelStep(key="signup", count=totals.signup, rate=_rate(totals.signup, totals.signup)),
+        FunnelStep(
+            key="onboarding",
+            count=totals.onboarding,
+            rate=_rate(totals.onboarding, totals.signup),
+        ),
+        FunnelStep(
+            key="first_task",
+            count=totals.first_task,
+            rate=_rate(totals.first_task, totals.signup),
+        ),
+        FunnelStep(
+            key="first_completion",
+            count=totals.first_completion,
+            rate=_rate(totals.first_completion, totals.signup),
+        ),
+        FunnelStep(
+            key="first_focus",
+            count=totals.first_focus,
+            rate=_rate(totals.first_focus, totals.signup),
+        ),
+        FunnelStep(
+            key="assistant_used",
+            count=totals.assistant_used,
+            rate=_rate(totals.assistant_used, totals.signup),
+        ),
+    ]
+
+    return FunnelResponse(
+        range=MetricRange(days=days, start=start, end=end, timezone=METRICS_TIMEZONE),
+        totals=totals,
+        steps=steps,
+        daily=daily,
     )

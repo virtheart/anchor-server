@@ -1,10 +1,15 @@
-from datetime import UTC, datetime, timedelta
+import csv
+import io
+import json
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin.dependencies import AdminAuth, get_current_auth
@@ -122,10 +127,27 @@ async def list_audit_logs(
     db: Annotated[AsyncSession, Depends(get_session)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    action: Annotated[str | None, Query(max_length=120)] = None,
+    target_type: Annotated[str | None, Query(max_length=60)] = None,
+    target_id: Annotated[str | None, Query(max_length=120)] = None,
+    admin_user_id: Annotated[UUID | None, Query()] = None,
+    q: Annotated[str | None, Query(max_length=120)] = None,
+    start: Annotated[date | None, Query()] = None,
+    end: Annotated[date | None, Query()] = None,
 ) -> AuditLogListResponse:
+    filters = _audit_filters(
+        action=action,
+        target_type=target_type,
+        target_id=target_id,
+        admin_user_id=admin_user_id,
+        q=q,
+        start=start,
+        end=end,
+    )
     result = await db.execute(
         select(AdminAuditLog, AdminUser.email)
         .outerjoin(AdminUser, AdminUser.id == AdminAuditLog.admin_user_id)
+        .where(*filters)
         .order_by(AdminAuditLog.created_at.desc(), AdminAuditLog.id.desc())
         .limit(limit)
         .offset(offset)
@@ -136,6 +158,101 @@ async def list_audit_logs(
         item.admin_email = admin_email
         items.append(item)
     total = (
-        await db.execute(select(func.count()).select_from(AdminAuditLog))
+        await db.execute(select(func.count()).select_from(AdminAuditLog).where(*filters))
     ).scalar_one()
-    return AuditLogListResponse(items=items, total=total)
+    return AuditLogListResponse(items=items, total=int(total))
+
+
+def _audit_filters(
+    *,
+    action: str | None,
+    target_type: str | None,
+    target_id: str | None,
+    admin_user_id: UUID | None,
+    q: str | None,
+    start: date | None,
+    end: date | None,
+) -> list[Any]:
+    filters: list[Any] = []
+    if action and action.strip():
+        filters.append(AdminAuditLog.action.ilike(f"{action.strip()}%"))
+    if target_type and target_type.strip():
+        filters.append(AdminAuditLog.target_type == target_type.strip())
+    if target_id and target_id.strip():
+        filters.append(AdminAuditLog.target_id == target_id.strip())
+    if admin_user_id is not None:
+        filters.append(AdminAuditLog.admin_user_id == admin_user_id)
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        filters.append(
+            or_(
+                AdminAuditLog.action.ilike(pattern),
+                AdminAuditLog.target_id.ilike(pattern),
+                cast(AdminAuditLog.ip, String).ilike(pattern),
+            )
+        )
+    tz = ZoneInfo("Asia/Shanghai")
+    if start is not None:
+        filters.append(
+            AdminAuditLog.created_at >= datetime.combine(start, time.min, tzinfo=tz)
+        )
+    if end is not None:
+        filters.append(
+            AdminAuditLog.created_at
+            < datetime.combine(end + timedelta(days=1), time.min, tzinfo=tz)
+        )
+    return filters
+
+
+@router.get("/audit-logs/export")
+async def export_audit_logs(
+    _auth: Annotated[AdminAuth, Depends(get_current_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    action: Annotated[str | None, Query(max_length=120)] = None,
+    target_type: Annotated[str | None, Query(max_length=60)] = None,
+    target_id: Annotated[str | None, Query(max_length=120)] = None,
+    admin_user_id: Annotated[UUID | None, Query()] = None,
+    q: Annotated[str | None, Query(max_length=120)] = None,
+    start: Annotated[date | None, Query()] = None,
+    end: Annotated[date | None, Query()] = None,
+) -> Response:
+    filters = _audit_filters(
+        action=action,
+        target_type=target_type,
+        target_id=target_id,
+        admin_user_id=admin_user_id,
+        q=q,
+        start=start,
+        end=end,
+    )
+    rows = await db.execute(
+        select(AdminAuditLog, AdminUser.email)
+        .outerjoin(AdminUser, AdminUser.id == AdminAuditLog.admin_user_id)
+        .where(*filters)
+        .order_by(AdminAuditLog.created_at.desc(), AdminAuditLog.id.desc())
+        .limit(10000)
+    )
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(
+        ["时间", "管理员", "操作", "对象类型", "对象 ID", "IP", "变更前", "变更后"]
+    )
+    for log, admin_email in rows.all():
+        writer.writerow(
+            [
+                log.created_at.isoformat(),
+                admin_email or "",
+                log.action,
+                log.target_type or "",
+                log.target_id or "",
+                str(log.ip) if log.ip is not None else "",
+                json.dumps(log.before, ensure_ascii=False) if log.before else "",
+                json.dumps(log.after, ensure_ascii=False) if log.after else "",
+            ]
+        )
+    filename = f"audit-logs-{datetime.now(UTC).date().isoformat()}.csv"
+    return Response(
+        content="\ufeff" + buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

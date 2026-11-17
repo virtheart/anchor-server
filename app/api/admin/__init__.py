@@ -2,9 +2,11 @@ from fastapi import APIRouter
 
 from app.api.admin import (
     app_users,
+    assistant_usage,
     auth,
     auth_settings,
     email_settings,
+    feedback,
     metrics,
     oauth_settings,
     overview,
@@ -18,5 +20,7 @@ router.include_router(email_settings.router)
 router.include_router(sms_settings.router)
 router.include_router(oauth_settings.router)
 router.include_router(app_users.router)
+router.include_router(feedback.router)
+router.include_router(assistant_usage.router)
 router.include_router(overview.router)
 router.include_router(metrics.router)
