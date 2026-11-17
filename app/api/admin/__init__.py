@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.admin import (
+    admins,
     alipay_settings,
     app_users,
     assistant_usage,
@@ -17,10 +18,13 @@ from app.api.admin import (
     push_settings,
     search_ops,
     sms_settings,
+    system_ops,
 )
 
 router = APIRouter(prefix="/admin")
 router.include_router(auth.router)
+router.include_router(admins.router)
+router.include_router(system_ops.router)
 router.include_router(auth_settings.router)
 router.include_router(email_settings.router)
 router.include_router(sms_settings.router)

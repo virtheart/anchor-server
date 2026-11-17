@@ -3,7 +3,13 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 
+from app.core.config import settings
 from app.main import app
+
+
+@pytest.fixture(autouse=True)
+def _disable_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "rate_limit_enabled", False)
 
 
 @pytest.fixture

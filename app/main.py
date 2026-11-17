@@ -10,7 +10,9 @@ from app.api.router import api_router
 from app.core.config import settings
 from app.core.db import engine
 from app.core.logging import configure_logging
+from app.core.rate_limit import RateLimitMiddleware
 from app.core.redis import redis
+from app.services.alerts import run_alert_scheduler
 from app.services.reminders import run_reminder_scheduler
 
 
@@ -23,10 +25,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if settings.reminder_worker_enabled
         else None
     )
+    alerts = asyncio.create_task(run_alert_scheduler(stop_event))
     try:
         yield
     finally:
         stop_event.set()
+        await alerts
         if worker is not None:
             await worker
         await redis.aclose()
@@ -50,6 +54,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.trusted_hosts)
+app.add_middleware(RateLimitMiddleware)
 app.include_router(api_router)
 
 

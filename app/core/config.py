@@ -40,6 +40,13 @@ class Settings(BaseSettings):
     app_otp_max_attempts: int = 5
     app_otp_send_ip_hourly: int = 20
 
+    ops_backup_dir: str = "../anchor-deploy/backups"
+    ops_backup_script: str = "../anchor-deploy/ops/backup.sh"
+    alert_poll_seconds: int = 120
+
+    rate_limit_enabled: bool = True
+    rate_limit_per_minute: int = 300
+
     reminder_worker_enabled: bool = True
     reminder_poll_seconds: int = 20
     reminder_grace_seconds: int = 900

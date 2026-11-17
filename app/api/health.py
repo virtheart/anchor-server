@@ -69,8 +69,7 @@ async def liveness() -> dict[str, str]:
     }
 
 
-@router.get("/health/deps")
-async def dependencies(response: Response) -> dict[str, object]:
+async def dependency_checks() -> dict[str, dict[str, object]]:
     checks = await asyncio.gather(
         _timed("postgres", _check_postgres),
         _timed("redis", _check_redis),
@@ -78,9 +77,20 @@ async def dependencies(response: Response) -> dict[str, object]:
         _timed("rabbitmq", _check_rabbitmq),
         _timed("s3", _check_s3),
     )
-    result: dict[str, dict[str, object]] = dict(checks)
-    critical = ("postgres", "redis", "meilisearch", "rabbitmq")
-    healthy = all(bool(result[name].get("ok")) for name in critical)
+    return dict(checks)
+
+
+CRITICAL_CHECKS = ("postgres", "redis", "meilisearch", "rabbitmq")
+
+
+def checks_healthy(result: dict[str, dict[str, object]]) -> bool:
+    return all(bool(result[name].get("ok")) for name in CRITICAL_CHECKS)
+
+
+@router.get("/health/deps")
+async def dependencies(response: Response) -> dict[str, object]:
+    result = await dependency_checks()
+    healthy = checks_healthy(result)
     if not healthy:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return {"status": "ok" if healthy else "degraded", "checks": result}
