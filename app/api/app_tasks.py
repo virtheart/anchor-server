@@ -14,6 +14,7 @@ from app.models.app_user import AppUser, AppUserProfile
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
 from app.services import sharing as sharing_service
+from app.services.activity import record_activity
 from app.services.notifications import emit_notification, publish_notifications
 from app.services.reminders import compute_remind_at
 
@@ -1089,6 +1090,14 @@ async def create_task(
         raise _bad_request("重复的任务请求") from exc
     if task.is_highlighted:
         await _clear_other_highlights(db, auth.user.id, task.scheduled_on, keep_id=task.id)
+    await record_activity(
+        db,
+        task_id=task.id,
+        actor=auth.user,
+        kind="created",
+        summary="创建了任务",
+        data={"project_id": str(task.project_id) if task.project_id else None},
+    )
     await db.commit()
     await _notify_task_assignment(db, actor=auth.user, task=task)
     return TaskOut.from_model(await _reload_task(db, auth.user.id, task.id))
@@ -1107,6 +1116,16 @@ async def update_task(
     ):
         raise sharing_service.forbidden("当前角色只能查看项目任务")
     previous_assignee = task.assignee_user_id
+    before_kind = {
+        "completed": task.completed_at is not None,
+        "skipped": task.skipped_at is not None,
+        "scheduled_on": task.scheduled_on,
+        "scheduled_time": task.scheduled_time,
+        "project_id": task.project_id,
+        "title": task.title,
+        "description": task.description,
+        "priority": task.priority,
+    }
     data = payload.model_dump(exclude_unset=True)
 
     final_on = data.get("scheduled_on", task.scheduled_on)
@@ -1289,6 +1308,59 @@ async def update_task(
         for subtask_id, orphan in existing.items():
             if subtask_id not in seen:
                 await db.delete(orphan)
+
+    if task.completed_at is not None and not before_kind["completed"]:
+        await record_activity(
+            db, task_id=task.id, actor=auth.user, kind="completed", summary="完成了任务"
+        )
+    elif task.completed_at is None and before_kind["completed"]:
+        await record_activity(
+            db, task_id=task.id, actor=auth.user, kind="reopened", summary="重新打开了任务"
+        )
+    if task.skipped_at is not None and not before_kind["skipped"]:
+        await record_activity(
+            db, task_id=task.id, actor=auth.user, kind="skipped", summary="跳过了本次任务"
+        )
+    if task.assignee_user_id is not None and task.assignee_user_id != previous_assignee:
+        assignee_name = await db.scalar(
+            select(AppUser.display_name).where(AppUser.id == task.assignee_user_id)
+        )
+        await record_activity(
+            db,
+            task_id=task.id,
+            actor=auth.user,
+            kind="assigned",
+            summary=f"指派给 {assignee_name or '成员'}",
+            data={"assignee_user_id": str(task.assignee_user_id)},
+        )
+    if (task.scheduled_on, task.scheduled_time) != (
+        before_kind["scheduled_on"],
+        before_kind["scheduled_time"],
+    ):
+        await record_activity(
+            db,
+            task_id=task.id,
+            actor=auth.user,
+            kind="schedule_changed",
+            summary="调整了时间",
+            data={
+                "scheduled_on": task.scheduled_on.isoformat()
+                if task.scheduled_on
+                else None,
+                "scheduled_time": task.scheduled_time.isoformat()
+                if task.scheduled_time
+                else None,
+            },
+        )
+    if (
+        task.title != before_kind["title"]
+        or task.description != before_kind["description"]
+        or task.priority != before_kind["priority"]
+        or task.project_id != before_kind["project_id"]
+    ):
+        await record_activity(
+            db, task_id=task.id, actor=auth.user, kind="updated", summary="更新了任务"
+        )
 
     await db.commit()
     if task.assignee_user_id is not None and task.assignee_user_id != previous_assignee:

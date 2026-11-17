@@ -1,5 +1,6 @@
 from app.models.admin import AdminAuditLog, AdminSession, AdminUser
 from app.models.app_user import AppUser, AppUserIdentity, AppUserProfile, AppUserSession
+from app.models.collaboration import TaskActivity, TaskAttachment, TaskComment
 from app.models.email import EmailOutbox
 from app.models.focus import FocusSession
 from app.models.habit import Habit, HabitCheckIn
@@ -27,6 +28,9 @@ __all__ = [
     "ProjectMember",
     "ProjectSection",
     "Task",
+    "TaskActivity",
+    "TaskAttachment",
+    "TaskComment",
     "TaskSeries",
     "TaskSubtask",
 ]

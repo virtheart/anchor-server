@@ -4,6 +4,7 @@ from app.api import (
     admin,
     app_account,
     app_auth,
+    app_collaboration,
     app_focus,
     app_habits,
     app_insights,
@@ -27,6 +28,7 @@ api_router.include_router(app_profile.router)
 api_router.include_router(app_tasks.router)
 api_router.include_router(app_sharing.router)
 api_router.include_router(app_notifications.router)
+api_router.include_router(app_collaboration.router)
 api_router.include_router(app_insights.router)
 api_router.include_router(app_habits.router)
 api_router.include_router(app_focus.router)

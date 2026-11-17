@@ -26,6 +26,7 @@ NOTIFICATION_KINDS = (
     "invitation_declined",
     "member_removed",
     "task_assigned",
+    "comment_added",
 )
 
 
@@ -41,7 +42,7 @@ class Notification(Base):
         CheckConstraint(
             "kind IN ('task_reminder', 'habit_reminder', 'project_invitation', "
             "'invitation_accepted', 'invitation_declined', 'member_removed', "
-            "'task_assigned')",
+            "'task_assigned', 'comment_added')",
             name="ck_notifications_kind",
         ),
         UniqueConstraint("app_user_id", "dedupe_key", name="uq_notifications_user_dedupe"),
