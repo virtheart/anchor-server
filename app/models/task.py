@@ -173,7 +173,7 @@ class TaskSeries(Base):
     scheduled_time: Mapped[time | None] = mapped_column(Time)
     duration_minutes: Mapped[int | None] = mapped_column(SmallInteger)
     reminder: Mapped[str] = mapped_column(
-        String(24), nullable=False, server_default=text("'ten_minutes_before'")
+        String(24), nullable=False, server_default=text("'at_time'")
     )
     remind_at_place: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
     repeat_kind: Mapped[str] = mapped_column(
@@ -314,7 +314,7 @@ class Task(Base):
     scheduled_time: Mapped[time | None] = mapped_column(Time)
     duration_minutes: Mapped[int | None] = mapped_column(SmallInteger)
     reminder: Mapped[str] = mapped_column(
-        String(24), nullable=False, server_default=text("'ten_minutes_before'")
+        String(24), nullable=False, server_default=text("'at_time'")
     )
     remind_at_place: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
     remind_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

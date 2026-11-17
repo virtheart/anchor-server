@@ -96,7 +96,7 @@ def compute_remind_at(
     )
     local_moment = quiet_shift(local_moment, quiet_window)
     moment = local_moment - offset
-    # 提前 N 分钟可能落在创建时刻之前（例如 00:57 的任务默认提前 10 分钟），
+    # 提前 N 分钟可能落在创建时刻之前（例如 00:57 的任务选了提前 10 分钟），
     # 这种提醒永远排不进系统通知。此时退回准点提醒，保证到点仍能叫醒用户。
     now = datetime.now(UTC)
     if moment <= now < local_moment:

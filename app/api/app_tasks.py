@@ -322,7 +322,7 @@ class TaskCreate(_TaskPayload):
     title: str = Field(min_length=1, max_length=500)
     priority: int = Field(default=4, ge=1, le=4)
     today_group: TodayGroup = "later"
-    reminder: Reminder = "ten_minutes_before"
+    reminder: Reminder = "at_time"
     remind_at_place: bool = False
     repeat_kind: RepeatKind = "never"
     repeat_weekdays: list[int] = Field(default_factory=list)

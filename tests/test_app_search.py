@@ -1,3 +1,4 @@
+import asyncio
 import secrets
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -124,6 +125,12 @@ async def test_search_returns_tasks_and_projects(
     )
 
     body = await _search(client, user.headers, q="launch")
+    # 索引由 worker 异步写入；刚创建的任务可能比项目晚一拍才进 Meilisearch。
+    for _ in range(30):
+        if [item["id"] for item in body["tasks"]] == [task["id"]]:
+            break
+        await asyncio.sleep(0.1)
+        body = await _search(client, user.headers, q="launch")
     assert body["source"] in {"meilisearch", "database"}
     assert [item["id"] for item in body["tasks"]] == [task["id"]]
     assert body["tasks"][0]["project_name"] == "Q4 Launch"
