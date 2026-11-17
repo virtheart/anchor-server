@@ -12,9 +12,9 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.app_auth import _otp_http_error
 from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.api.app_profile import AppMeOut, load_me
+from app.api.otp_http import otp_http_error
 from app.api.request_meta import get_client_ip
 from app.core.config import settings
 from app.core.db import get_session
@@ -189,7 +189,7 @@ async def send_contact_code(
     try:
         code = await issue_code(channel=payload.channel, target=target, ip=ip)
     except OtpError as exc:
-        raise _otp_http_error(exc) from exc
+        raise otp_http_error(exc) from exc
 
     try:
         if payload.channel == "phone":
@@ -233,7 +233,7 @@ async def update_contact(
     try:
         await verify_code(channel=payload.channel, target=target, code=payload.code)
     except OtpError as exc:
-        raise _otp_http_error(exc) from exc
+        raise otp_http_error(exc) from exc
 
     if payload.channel == "phone":
         auth.user.phone = target
@@ -281,7 +281,7 @@ async def delete_account(
         try:
             await verify_code(channel=payload.channel, target=bound, code=payload.code)
         except OtpError as exc:
-            raise _otp_http_error(exc) from exc
+            raise otp_http_error(exc) from exc
 
     await db.delete(auth.user)
     await db.commit()

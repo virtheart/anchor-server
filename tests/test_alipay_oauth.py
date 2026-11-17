@@ -24,6 +24,7 @@ from app.services.alipay_oauth import (
 )
 from app.services.alipay_settings import AlipayOAuthSettings
 from app.services.oauth_settings import XiaomiOAuthSettings
+from app.services.oauth_tickets import OAuthTicketInvalid, PendingOAuthAccount
 
 PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 PRIVATE_PEM = PRIVATE_KEY.private_bytes(
@@ -242,6 +243,9 @@ class StubResult:
     def first(self) -> Any:
         return self._row
 
+    def scalar_one_or_none(self) -> Any:
+        return self._row
+
 
 class StubSession:
     def __init__(self, results: list[StubResult]) -> None:
@@ -260,35 +264,25 @@ class StubSession:
                 obj.id = uuid4()
 
 
-async def test_resolve_alipay_user_links_existing_identity():
+async def test_find_alipay_identity_scopes_by_provider():
     user = AppUser(id=uuid4(), display_name="Anchor 用户")
     stored = AppUserIdentity(
         app_user_id=user.id, provider="alipay", provider_user_id="open-1"
     )
     db = StubSession([StubResult((stored, user))])
 
-    resolved, is_new = await app_oauth._resolve_alipay_user(db, make_identity())
+    row = await app_oauth._find_alipay_identity(db, "open-1")
 
-    assert resolved is user
-    assert is_new is False
-    assert stored.last_login_at is not None
-    assert db.added == []
+    assert row == (stored, user)
 
 
-async def test_resolve_alipay_user_creates_account():
+async def test_find_alipay_identity_returns_none_when_unbound():
     db = StubSession([StubResult(None)])
 
-    resolved, is_new = await app_oauth._resolve_alipay_user(db, make_identity())
+    row = await app_oauth._find_alipay_identity(db, "open-1")
 
-    assert is_new is True
-    assert resolved.phone is None
-    assert resolved.id is not None
-    user_row, identity_row = db.added
-    assert isinstance(user_row, AppUser)
-    assert isinstance(identity_row, AppUserIdentity)
-    assert identity_row.provider == "alipay"
-    assert identity_row.provider_user_id == "open-1"
-    assert identity_row.app_user_id == resolved.id
+    assert row is None
+    assert db.added == []
 
 
 class FakeIssuedSession:
@@ -308,11 +302,43 @@ def make_user(status: str = "active") -> AppUser:
 
 
 class StubDb:
-    async def commit(self) -> None:
-        return None
+    def __init__(self, results: list[StubResult] | None = None) -> None:
+        self._results = list(results or [])
+        self.added: list[Any] = []
+        self.committed = False
+        self.rolled_back = False
+
+    async def execute(self, statement: Any) -> StubResult:
+        return self._results.pop(0)
+
+    def add(self, obj: Any) -> None:
+        self.added.append(obj)
 
     async def flush(self) -> None:
-        return None
+        for obj in self.added:
+            if isinstance(obj, AppUser):
+                if obj.id is None:
+                    obj.id = uuid4()
+                if obj.status is None:
+                    obj.status = "active"
+                if obj.created_at is None:
+                    obj.created_at = datetime.now(UTC)
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+
+def make_ticket() -> PendingOAuthAccount:
+    return PendingOAuthAccount(
+        provider="alipay",
+        provider_user_id="open-1",
+        open_id="open-1",
+        user_id="2088000000000001",
+        claims={"open_id": "open-1"},
+    )
 
 
 @pytest.fixture
@@ -372,24 +398,61 @@ async def test_auth_info_rejects_invalid_private_key(
     assert "私钥" in response.json()["detail"]
 
 
-async def test_alipay_login_issues_tokens(
-    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
-):
+def configure_alipay(monkeypatch: pytest.MonkeyPatch) -> None:
     async def configured(session: Any) -> AlipayOAuthSettings:
         return CONFIGURED
+
+    monkeypatch.setattr(app_oauth, "get_alipay_settings", configured)
+
+
+def stub_ticket(
+    monkeypatch: pytest.MonkeyPatch, account: PendingOAuthAccount | None = None
+) -> None:
+    pending = account or make_ticket()
+
+    async def read(ticket: str) -> PendingOAuthAccount:
+        assert ticket == TICKET
+        return pending
+
+    async def consume(ticket: str) -> None:
+        assert ticket == TICKET
+
+    monkeypatch.setattr(app_oauth, "read_ticket", read)
+    monkeypatch.setattr(app_oauth, "consume_ticket", consume)
+
+
+def use_db(db: StubDb) -> None:
+    app.dependency_overrides[get_session] = lambda: db
+
+
+def stub_otp_verified(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def verify(*args: Any, **kwargs: Any) -> None:
+        assert kwargs["channel"] == "email"
+        assert kwargs["target"] == "e2e.anchor@virtheart.com"
+        assert kwargs["code"] == "123456"
+
+    monkeypatch.setattr(app_oauth, "verify_code", verify)
+
+
+TICKET = "t" * 40
+
+
+async def test_alipay_login_issues_tokens_for_known_identity(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    user = make_user()
+    stored = AppUserIdentity(
+        app_user_id=user.id, provider="alipay", provider_user_id="open-1"
+    )
 
     async def fetch(config: AlipayOAuthSettings, *, code: str) -> AlipayIdentity:
         assert config is CONFIGURED
         assert code == "auth-code-123456"
         return make_identity()
 
-    async def resolve(db: Any, identity: AlipayIdentity) -> tuple[AppUser, bool]:
-        assert identity.provider_user_id == "open-1"
-        return make_user(), True
-
-    monkeypatch.setattr(app_oauth, "get_alipay_settings", configured)
+    configure_alipay(monkeypatch)
     monkeypatch.setattr(app_oauth, "fetch_identity", fetch)
-    monkeypatch.setattr(app_oauth, "_resolve_alipay_user", resolve)
+    use_db(StubDb([StubResult((stored, user))]))
 
     response = await api_client.post(
         "/api/auth/oauth/alipay/login",
@@ -398,33 +461,201 @@ async def test_alipay_login_issues_tokens(
 
     assert response.status_code == status.HTTP_200_OK
     body = response.json()
-    assert body["access_token"] == "access-token"
-    assert body["refresh_token"] == "refresh-token"
-    assert body["is_new_user"] is True
-    assert body["user"]["phone"] is None
+    assert body["status"] == "ok"
+    assert body["ticket"] is None
+    assert body["tokens"]["access_token"] == "access-token"
+    assert body["tokens"]["refresh_token"] == "refresh-token"
+    assert body["tokens"]["is_new_user"] is False
+    assert body["tokens"]["user"]["phone"] is None
+    assert stored.last_login_at is not None
+
+
+async def test_alipay_login_requires_account_when_identity_unbound(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    async def fetch(config: AlipayOAuthSettings, *, code: str) -> AlipayIdentity:
+        return make_identity()
+
+    async def issue(account: PendingOAuthAccount) -> str:
+        assert account.provider == "alipay"
+        assert account.provider_user_id == "open-1"
+        return TICKET
+
+    configure_alipay(monkeypatch)
+    monkeypatch.setattr(app_oauth, "fetch_identity", fetch)
+    monkeypatch.setattr(app_oauth, "issue_ticket", issue)
+    db = StubDb([StubResult(None)])
+    use_db(db)
+
+    response = await api_client.post(
+        "/api/auth/oauth/alipay/login", json={"auth_code": "auth-code-123456"}
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {"status": "account_required", "tokens": None, "ticket": TICKET}
+    assert db.added == []
+    assert db.committed is False
 
 
 async def test_alipay_login_rejects_disabled_user(
     api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    async def configured(session: Any) -> AlipayOAuthSettings:
-        return CONFIGURED
+    user = make_user(status="disabled")
+    stored = AppUserIdentity(
+        app_user_id=user.id, provider="alipay", provider_user_id="open-1"
+    )
 
     async def fetch(config: AlipayOAuthSettings, *, code: str) -> AlipayIdentity:
         return make_identity()
 
-    async def resolve(db: Any, identity: AlipayIdentity) -> tuple[AppUser, bool]:
-        return make_user(status="disabled"), False
-
-    monkeypatch.setattr(app_oauth, "get_alipay_settings", configured)
+    configure_alipay(monkeypatch)
     monkeypatch.setattr(app_oauth, "fetch_identity", fetch)
-    monkeypatch.setattr(app_oauth, "_resolve_alipay_user", resolve)
+    use_db(StubDb([StubResult((stored, user))]))
 
     response = await api_client.post(
         "/api/auth/oauth/alipay/login", json={"auth_code": "auth-code-123456"}
     )
 
     assert response.status_code == status.HTTP_403_FORBIDDEN
+
+
+async def test_alipay_register_creates_user_and_identity(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    stub_ticket(monkeypatch)
+    db = StubDb([StubResult(None)])
+    use_db(db)
+
+    response = await api_client.post(
+        "/api/auth/oauth/alipay/register", json={"ticket": TICKET}
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert body["access_token"] == "access-token"
+    assert body["is_new_user"] is True
+    users = [obj for obj in db.added if isinstance(obj, AppUser)]
+    identities = [obj for obj in db.added if isinstance(obj, AppUserIdentity)]
+    assert len(users) == 1
+    assert len(identities) == 1
+    identity = identities[0]
+    assert identity.provider == "alipay"
+    assert identity.provider_user_id == "open-1"
+    assert identity.app_user_id == users[0].id
+    assert db.committed is True
+
+
+async def test_alipay_register_reuses_identity_when_already_bound(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    user = make_user()
+    stored = AppUserIdentity(
+        app_user_id=user.id, provider="alipay", provider_user_id="open-1"
+    )
+    stub_ticket(monkeypatch)
+    db = StubDb([StubResult((stored, user))])
+    use_db(db)
+
+    response = await api_client.post(
+        "/api/auth/oauth/alipay/register", json={"ticket": TICKET}
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["is_new_user"] is False
+    assert [obj for obj in db.added if isinstance(obj, AppUser)] == []
+
+
+async def test_alipay_register_rejects_invalid_ticket(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    async def read(ticket: str) -> PendingOAuthAccount:
+        raise OAuthTicketInvalid("登录信息已失效，请重新使用支付宝登录")
+
+    monkeypatch.setattr(app_oauth, "read_ticket", read)
+
+    response = await api_client.post(
+        "/api/auth/oauth/alipay/register", json={"ticket": TICKET}
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "已失效" in response.json()["detail"]
+
+
+async def test_alipay_bind_attaches_identity_to_existing_account(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    user = make_user()
+    stub_ticket(monkeypatch)
+    stub_otp_verified(monkeypatch)
+    db = StubDb([StubResult(user), StubResult(None)])
+    use_db(db)
+
+    response = await api_client.post(
+        "/api/auth/oauth/alipay/bind",
+        json={
+            "ticket": TICKET,
+            "channel": "email",
+            "target": "e2e.anchor@virtheart.com",
+            "code": "123456",
+        },
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["is_new_user"] is False
+    identities = [obj for obj in db.added if isinstance(obj, AppUserIdentity)]
+    assert len(identities) == 1
+    assert identities[0].app_user_id == user.id
+    assert identities[0].provider == "alipay"
+    assert db.committed is True
+
+
+async def test_alipay_bind_rejects_unknown_account(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    stub_ticket(monkeypatch)
+    stub_otp_verified(monkeypatch)
+    db = StubDb([StubResult(None)])
+    use_db(db)
+
+    response = await api_client.post(
+        "/api/auth/oauth/alipay/bind",
+        json={
+            "ticket": TICKET,
+            "channel": "email",
+            "target": "e2e.anchor@virtheart.com",
+            "code": "123456",
+        },
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "未找到该账号" in response.json()["detail"]
+
+
+async def test_alipay_bind_rejects_identity_owned_by_other_user(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    user = make_user()
+    other = make_user()
+    owner = AppUserIdentity(
+        app_user_id=other.id, provider="alipay", provider_user_id="open-1"
+    )
+    stub_ticket(monkeypatch)
+    stub_otp_verified(monkeypatch)
+    db = StubDb([StubResult(user), StubResult((owner, other))])
+    use_db(db)
+
+    response = await api_client.post(
+        "/api/auth/oauth/alipay/bind",
+        json={
+            "ticket": TICKET,
+            "channel": "email",
+            "target": "e2e.anchor@virtheart.com",
+            "code": "123456",
+        },
+    )
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert "其他 Anchor 账号" in response.json()["detail"]
 
 
 async def test_alipay_login_maps_rejected_to_400(

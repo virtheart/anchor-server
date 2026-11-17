@@ -6,9 +6,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.app_auth import _otp_http_error
 from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.api.app_schemas import AppUserOut, TokenResponse
+from app.api.otp_http import otp_http_error
 from app.api.request_meta import get_client_ip, get_user_agent
 from app.core.config import settings
 from app.core.db import get_session
@@ -214,7 +214,7 @@ async def send_password_code(
     try:
         code = await issue_code(channel=otp_channel, target=target, ip=ip)
     except OtpError as exc:
-        raise _otp_http_error(exc) from exc
+        raise otp_http_error(exc) from exc
 
     try:
         if otp_channel == "phone":
@@ -260,7 +260,7 @@ async def reset_password(
     try:
         await verify_code(channel=otp_channel, target=target, code=payload.code)
     except OtpError as exc:
-        raise _otp_http_error(exc) from exc
+        raise otp_http_error(exc) from exc
 
     if user.password_hash and verify_password(user.password_hash, payload.new_password):
         raise HTTPException(

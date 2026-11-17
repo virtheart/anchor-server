@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.api.app_profile import AppMeOut, load_me
 from app.api.app_schemas import AppUserOut, TokenResponse
+from app.api.otp_http import otp_http_error
 from app.api.request_meta import get_client_ip, get_user_agent
 from app.core.app_tokens import create_access_token
 from app.core.config import settings
@@ -19,12 +20,8 @@ from app.services.app_sessions import issue_app_session
 from app.services.auth_settings import get_auth_policy
 from app.services.email import EmailError, send_verification_code_email
 from app.services.otp import (
-    OtpCooldown,
     OtpError,
-    OtpInvalid,
-    OtpRateLimited,
     OtpTargetError,
-    OtpUnavailable,
     discard_code,
     issue_code,
     normalize_otp_target,
@@ -63,25 +60,6 @@ class RefreshRequest(BaseModel):
     refresh_token: str = Field(min_length=20, max_length=200)
 
 
-def _otp_http_error(exc: Exception) -> HTTPException:
-    if isinstance(exc, (OtpCooldown, OtpRateLimited)):
-        return HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-            headers={"Retry-After": str(exc.retry_after)},
-        )
-    if isinstance(exc, OtpUnavailable):
-        return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
-    if isinstance(exc, OtpTargetError):
-        return HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        )
-    if isinstance(exc, OtpInvalid):
-        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-    return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="验证码校验失败")
-
-
 @router.post("/codes", response_model=SendCodeResponse)
 async def send_code(
     payload: SendCodeRequest,
@@ -105,7 +83,7 @@ async def send_code(
     try:
         code = await issue_code(channel=payload.channel, target=target, ip=ip)
     except OtpError as exc:
-        raise _otp_http_error(exc) from exc
+        raise otp_http_error(exc) from exc
 
     try:
         if payload.channel == "phone":
@@ -154,7 +132,7 @@ async def login(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
     except OtpError as exc:
-        raise _otp_http_error(exc) from exc
+        raise otp_http_error(exc) from exc
 
     if payload.channel == "phone":
         result = await db.execute(select(AppUser).where(AppUser.phone == target))
