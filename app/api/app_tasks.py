@@ -16,7 +16,7 @@ from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubta
 from app.services import sharing as sharing_service
 from app.services.activity import record_activity
 from app.services.notifications import emit_notification, publish_notifications
-from app.services.reminders import compute_remind_at
+from app.services.reminders import compute_remind_at, quiet_window_from_profile
 
 router = APIRouter(prefix="/app", tags=["app-tasks"])
 
@@ -421,10 +421,20 @@ def _next_occurrence_on(
 
 
 async def _user_timezone(db: AsyncSession, user_id: UUID) -> str:
-    timezone = await db.scalar(
-        select(AppUserProfile.timezone).where(AppUserProfile.app_user_id == user_id)
+    timezone, _ = await _user_reminder_prefs(db, user_id)
+    return timezone
+
+
+async def _user_reminder_prefs(
+    db: AsyncSession, user_id: UUID
+) -> tuple[str, tuple[time, time] | None]:
+    profile = await db.get(AppUserProfile, user_id)
+    if profile is None:
+        return "Asia/Shanghai", None
+    return (
+        profile.timezone or "Asia/Shanghai",
+        quiet_window_from_profile(profile),
     )
-    return timezone or "Asia/Shanghai"
 
 
 def _series_from_task(task: Task, *, timezone: str) -> TaskSeries:
@@ -480,6 +490,7 @@ def _task_from_series(
     position: int,
     now: datetime,
     timezone: str,
+    quiet_window: tuple[time, time] | None = None,
     assignee_user_id: UUID | None = None,
 ) -> Task:
     return Task(
@@ -500,7 +511,11 @@ def _task_from_series(
         remind_at_place=series.remind_at_place,
         assignee_user_id=assignee_user_id,
         remind_at=compute_remind_at(
-            occurrence_on, series.scheduled_time, series.reminder, timezone
+            occurrence_on,
+            series.scheduled_time,
+            series.reminder,
+            timezone,
+            quiet_window,
         ),
         repeat_kind=series.repeat_kind,
         repeat_weekdays=list(series.repeat_weekdays),
@@ -558,13 +573,15 @@ async def _ensure_next_occurrence(
     if next_on is None:
         return None
 
+    timezone, quiet_window = await _user_reminder_prefs(db, task.app_user_id)
     next_task = _task_from_series(
         series,
         occurrence_on=next_on,
         occurrence_index=next_index,
         position=await _next_position(db, task.app_user_id),
         now=now,
-        timezone=await _user_timezone(db, task.app_user_id),
+        timezone=timezone,
+        quiet_window=quiet_window,
         assignee_user_id=task.assignee_user_id,
     )
     db.add(next_task)
@@ -697,7 +714,7 @@ async def _notify_task_assignment(
     if assignee_id is None or assignee_id == actor.id:
         return
     enabled = await db.scalar(
-        select(AppUserProfile.project_activity_enabled).where(
+        select(AppUserProfile.assigned_to_me_enabled).where(
             AppUserProfile.app_user_id == assignee_id
         )
     )
@@ -1045,7 +1062,7 @@ async def create_task(
         )
     )
     now = datetime.now(UTC)
-    timezone = await _user_timezone(db, auth.user.id)
+    timezone, quiet_window = await _user_reminder_prefs(db, auth.user.id)
     task = Task(
         app_user_id=auth.user.id,
         project_id=project_id,
@@ -1061,7 +1078,11 @@ async def create_task(
         reminder=payload.reminder,
         remind_at_place=payload.remind_at_place,
         remind_at=compute_remind_at(
-            payload.scheduled_on, payload.scheduled_time, payload.reminder, timezone
+            payload.scheduled_on,
+            payload.scheduled_time,
+            payload.reminder,
+            timezone,
+            quiet_window,
         ),
         repeat_kind=payload.repeat_kind,
         repeat_weekdays=weekdays,
@@ -1205,11 +1226,13 @@ async def update_task(
     task.repeat_count = repeat_count
     if "scheduled_on" in data and final_on is None:
         task.scheduled_time = None
+    timezone, quiet_window = await _user_reminder_prefs(db, auth.user.id)
     task.remind_at = compute_remind_at(
         task.scheduled_on,
         task.scheduled_time,
         task.reminder,
-        await _user_timezone(db, auth.user.id),
+        timezone,
+        quiet_window,
     )
 
     now = datetime.now(UTC)

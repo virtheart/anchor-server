@@ -131,6 +131,32 @@ class AppUserProfile(Base):
     project_activity_enabled: Mapped[bool] = mapped_column(
         nullable=False, server_default=text("true")
     )
+    mentions_enabled: Mapped[bool] = mapped_column(nullable=False, server_default=text("true"))
+    comments_enabled: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
+    assigned_to_me_enabled: Mapped[bool] = mapped_column(
+        nullable=False, server_default=text("true")
+    )
+    quiet_hours_enabled: Mapped[bool] = mapped_column(
+        nullable=False, server_default=text("true")
+    )
+    quiet_hours_start: Mapped[time] = mapped_column(
+        Time, nullable=False, server_default=text("'22:00:00'")
+    )
+    quiet_hours_end: Mapped[time] = mapped_column(
+        Time, nullable=False, server_default=text("'08:00:00'")
+    )
+    morning_brief_enabled: Mapped[bool] = mapped_column(
+        nullable=False, server_default=text("true")
+    )
+    morning_brief_time: Mapped[time] = mapped_column(
+        Time, nullable=False, server_default=text("'07:45:00'")
+    )
+    evening_review_enabled: Mapped[bool] = mapped_column(
+        nullable=False, server_default=text("false")
+    )
+    evening_review_time: Mapped[time] = mapped_column(
+        Time, nullable=False, server_default=text("'18:30:00'")
+    )
     onboarding_version: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, server_default=text("1")
     )

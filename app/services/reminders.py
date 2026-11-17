@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +32,7 @@ REMINDER_OFFSETS = {
     "ten_minutes_before": timedelta(minutes=10),
     "one_hour_before": timedelta(hours=1),
 }
+QuietWindow = tuple[time, time] | None
 
 
 def resolve_timezone(value: str) -> str:
@@ -44,11 +45,42 @@ def resolve_timezone(value: str) -> str:
     return name
 
 
+def quiet_window_from_profile(profile: AppUserProfile | None) -> QuietWindow:
+    if profile is None or not profile.quiet_hours_enabled:
+        return None
+    if profile.quiet_hours_start == profile.quiet_hours_end:
+        return None
+    return profile.quiet_hours_start, profile.quiet_hours_end
+
+
+def _in_quiet_window(local_time: time, window: QuietWindow) -> bool:
+    if window is None:
+        return False
+    start, end = window
+    if start < end:
+        return start <= local_time < end
+    return local_time >= start or local_time < end
+
+
+def quiet_shift(local: datetime, window: QuietWindow) -> datetime:
+    """把落在免打扰时段的墙钟时间顺延到该时段结束。"""
+    if not _in_quiet_window(local.time(), window):
+        return local
+    assert window is not None
+    start, end = window
+    if start < end:
+        return datetime.combine(local.date(), end, tzinfo=local.tzinfo)
+    if local.time() >= start:
+        return datetime.combine(local.date() + timedelta(days=1), end, tzinfo=local.tzinfo)
+    return datetime.combine(local.date(), end, tzinfo=local.tzinfo)
+
+
 def compute_remind_at(
     scheduled_on: date | None,
     scheduled_time: time | None,
     reminder: str,
     timezone: str,
+    quiet_window: QuietWindow = None,
 ) -> datetime | None:
     if reminder == "none" or scheduled_on is None:
         return None
@@ -62,6 +94,7 @@ def compute_remind_at(
     local_moment = datetime.combine(
         scheduled_on, scheduled_time or ALL_DAY_REMINDER_TIME, tzinfo=zone
     )
+    local_moment = quiet_shift(local_moment, quiet_window)
     return (local_moment - offset).astimezone(UTC)
 
 
@@ -101,12 +134,12 @@ async def recompute_user_reminders(
     *,
     timezone: str | None = None,
 ) -> None:
-    """时区变化后重算该用户所有任务的提醒时刻（调用方负责 commit）。"""
+    """时区或免打扰设置变化后重算该用户所有任务的提醒时刻（调用方负责 commit）。"""
+    profile = await db.get(AppUserProfile, user_id)
     if timezone is None:
-        timezone = await db.scalar(
-            select(AppUserProfile.timezone).where(AppUserProfile.app_user_id == user_id)
-        )
+        timezone = profile.timezone if profile is not None else None
     zone = timezone or FALLBACK_TIMEZONE
+    window = quiet_window_from_profile(profile)
     tasks = await db.scalars(
         select(Task).where(
             Task.app_user_id == user_id,
@@ -116,7 +149,7 @@ async def recompute_user_reminders(
     )
     for task in tasks:
         task.remind_at = compute_remind_at(
-            task.scheduled_on, task.scheduled_time, task.reminder, zone
+            task.scheduled_on, task.scheduled_time, task.reminder, zone, window
         )
 
 
@@ -161,15 +194,19 @@ async def process_due_reminders(*, now: datetime | None = None) -> int:
             for task in due_tasks
         ]
         inserted = (
-            await db.execute(
-                pg_insert(Notification)
-                .values(values)
-                .on_conflict_do_nothing(
-                    index_elements=[Notification.app_user_id, Notification.dedupe_key]
+            (
+                await db.execute(
+                    pg_insert(Notification)
+                    .values(values)
+                    .on_conflict_do_nothing(
+                        index_elements=[Notification.app_user_id, Notification.dedupe_key]
+                    )
+                    .returning(Notification)
                 )
-                .returning(Notification)
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         await db.commit()
 
         if not inserted:
@@ -209,7 +246,13 @@ async def process_due_habit_reminders(*, now: datetime | None = None) -> int:
     async with SessionLocal() as db:
         rows = (
             await db.execute(
-                select(Habit, AppUserProfile.timezone)
+                select(
+                    Habit,
+                    AppUserProfile.timezone,
+                    AppUserProfile.quiet_hours_enabled,
+                    AppUserProfile.quiet_hours_start,
+                    AppUserProfile.quiet_hours_end,
+                )
                 .join(AppUserProfile, AppUserProfile.app_user_id == Habit.app_user_id)
                 .join(AppUser, AppUser.id == Habit.app_user_id)
                 .where(
@@ -225,7 +268,7 @@ async def process_due_habit_reminders(*, now: datetime | None = None) -> int:
             return 0
 
         due: list[tuple[Habit, date, datetime]] = []
-        for habit, timezone_name in rows:
+        for habit, timezone_name, quiet_enabled, quiet_start, quiet_end in rows:
             try:
                 zone = ZoneInfo(timezone_name)
             except (ZoneInfoNotFoundError, ValueError):
@@ -235,12 +278,18 @@ async def process_due_habit_reminders(*, now: datetime | None = None) -> int:
             reminder_time = habit.reminder_time
             if reminder_time is None:
                 continue
-            if habit.cadence == "weekdays" and local_date.weekday() >= 5:
-                continue
-            scheduled_local = datetime.combine(local_date, reminder_time, tzinfo=zone)
-            if scheduled_local > local_now or local_now - scheduled_local > grace:
-                continue
-            due.append((habit, local_date, scheduled_local))
+            window = (
+                (quiet_start, quiet_end) if quiet_enabled and quiet_start != quiet_end else None
+            )
+            # 免打扰可能把昨晚的提醒顺延到今天，所以同时检查昨天与今天。
+            for candidate_date in (local_date - timedelta(days=1), local_date):
+                if habit.cadence == "weekdays" and candidate_date.weekday() >= 5:
+                    continue
+                scheduled_local = datetime.combine(candidate_date, reminder_time, tzinfo=zone)
+                scheduled_local = quiet_shift(scheduled_local, window)
+                if scheduled_local > local_now or local_now - scheduled_local > grace:
+                    continue
+                due.append((habit, candidate_date, scheduled_local))
         if not due:
             return 0
 
@@ -294,15 +343,19 @@ async def process_due_habit_reminders(*, now: datetime | None = None) -> int:
             return 0
 
         inserted = (
-            await db.execute(
-                pg_insert(Notification)
-                .values(values)
-                .on_conflict_do_nothing(
-                    index_elements=[Notification.app_user_id, Notification.dedupe_key]
+            (
+                await db.execute(
+                    pg_insert(Notification)
+                    .values(values)
+                    .on_conflict_do_nothing(
+                        index_elements=[Notification.app_user_id, Notification.dedupe_key]
+                    )
+                    .returning(Notification)
                 )
-                .returning(Notification)
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         await db.commit()
         if not inserted:
             return 0
@@ -333,12 +386,158 @@ async def process_due_habit_reminders(*, now: datetime | None = None) -> int:
         return len(inserted)
 
 
+async def process_due_briefs(*, now: datetime | None = None) -> int:
+    """按用户时区生成早间简报与晚间回顾，每天各一条。"""
+    moment = now or datetime.now(UTC)
+    grace = timedelta(seconds=settings.reminder_grace_seconds)
+
+    async with SessionLocal() as db:
+        profiles = (
+            await db.scalars(
+                select(AppUserProfile)
+                .join(AppUser, AppUser.id == AppUserProfile.app_user_id)
+                .where(
+                    AppUser.status == "active",
+                    or_(
+                        AppUserProfile.morning_brief_enabled.is_(True),
+                        AppUserProfile.evening_review_enabled.is_(True),
+                    ),
+                )
+                .limit(1000)
+            )
+        ).all()
+        if not profiles:
+            return 0
+
+        due: list[tuple[AppUserProfile, str, date, datetime]] = []
+        for profile in profiles:
+            try:
+                zone = ZoneInfo(profile.timezone)
+            except (ZoneInfoNotFoundError, ValueError):
+                zone = ZoneInfo(FALLBACK_TIMEZONE)
+            local_now = moment.astimezone(zone)
+            local_date = local_now.date()
+            candidates = (
+                ("morning_brief", profile.morning_brief_enabled, profile.morning_brief_time),
+                ("evening_review", profile.evening_review_enabled, profile.evening_review_time),
+            )
+            for kind, enabled, brief_time in candidates:
+                if not enabled:
+                    continue
+                scheduled_local = datetime.combine(local_date, brief_time, tzinfo=zone)
+                if scheduled_local > local_now or local_now - scheduled_local > grace:
+                    continue
+                due.append((profile, kind, local_date, scheduled_local))
+        if not due:
+            return 0
+
+        rows = (
+            await db.execute(
+                select(
+                    Task.app_user_id,
+                    Task.scheduled_on,
+                    func.count(Task.id),
+                    func.count(Task.id).filter(Task.completed_at.is_not(None)),
+                )
+                .where(
+                    Task.app_user_id.in_({item[0].app_user_id for item in due}),
+                    Task.scheduled_on.in_({item[2] for item in due}),
+                    Task.deleted_at.is_(None),
+                    Task.skipped_at.is_(None),
+                )
+                .group_by(Task.app_user_id, Task.scheduled_on)
+            )
+        ).all()
+        stats = {
+            (user_id, scheduled_on): (int(total), int(done))
+            for user_id, scheduled_on, total, done in rows
+        }
+
+        values = []
+        for profile, kind, local_date, scheduled_local in due:
+            total, done = stats.get((profile.app_user_id, local_date), (0, 0))
+            open_count = total - done
+            if kind == "morning_brief":
+                title = "今日简报"
+                if total == 0:
+                    body = "今天还没有安排，给自己留一点空白。"
+                elif open_count == 0:
+                    body = f"今天安排了 {total} 项任务，已全部完成。"
+                else:
+                    body = f"今天有 {open_count} 项待办，已完成 {done} 项。"
+            else:
+                title = "晚间回顾"
+                if total == 0:
+                    body = "今天没有安排任务，睡前花一分钟规划明天吧。"
+                elif open_count == 0:
+                    body = f"今天完成了 {done} 项任务，收工。"
+                else:
+                    body = f"今天完成 {done} 项，还有 {open_count} 项待办，明天继续。"
+            values.append(
+                {
+                    "app_user_id": profile.app_user_id,
+                    "kind": kind,
+                    "title": title,
+                    "body": body,
+                    "scheduled_for": scheduled_local.astimezone(UTC),
+                    "dedupe_key": f"{kind}:{local_date.isoformat()}",
+                    "data": {"brief_date": local_date.isoformat()},
+                }
+            )
+        if not values:
+            return 0
+
+        inserted = (
+            (
+                await db.execute(
+                    pg_insert(Notification)
+                    .values(values)
+                    .on_conflict_do_nothing(
+                        index_elements=[Notification.app_user_id, Notification.dedupe_key]
+                    )
+                    .returning(Notification)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await db.commit()
+        if not inserted:
+            return 0
+
+        user_ids = {item.app_user_id for item in inserted}
+        counts = dict(
+            (
+                await db.execute(
+                    select(Notification.app_user_id, func.count(Notification.id))
+                    .where(
+                        Notification.app_user_id.in_(user_ids),
+                        Notification.read_at.is_(None),
+                    )
+                    .group_by(Notification.app_user_id)
+                )
+            ).all()
+        )
+        for item in inserted:
+            await notification_hub.publish(
+                item.app_user_id,
+                {"type": "notification", "notification": notification_payload(item)},
+            )
+        for user_id in user_ids:
+            await notification_hub.publish(
+                user_id, {"type": "unread", "unread_count": int(counts.get(user_id, 0))}
+            )
+        logger.info("简报调度：新增 %s 条通知", len(inserted))
+        return len(inserted)
+
+
 async def run_reminder_scheduler(stop_event: asyncio.Event) -> None:
     logger.info("提醒调度器已启动，轮询间隔 %s 秒", settings.reminder_poll_seconds)
     while not stop_event.is_set():
         try:
             await process_due_reminders()
             await process_due_habit_reminders()
+            await process_due_briefs()
         except asyncio.CancelledError:
             raise
         except Exception:

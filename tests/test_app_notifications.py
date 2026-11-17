@@ -14,7 +14,10 @@ from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserProfile, AppUserSession
 from app.models.habit import Habit
 from app.models.notification import Notification
-from app.services.reminders import process_due_habit_reminders
+from app.services.reminders import (
+    process_due_briefs,
+    process_due_habit_reminders,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -104,12 +107,8 @@ async def _invite(
     return response.json()
 
 
-async def _accept(
-    client: httpx.AsyncClient, headers: dict[str, str], invitation_id: str
-) -> None:
-    response = await client.post(
-        f"/api/app/invitations/{invitation_id}/accept", headers=headers
-    )
+async def _accept(client: httpx.AsyncClient, headers: dict[str, str], invitation_id: str) -> None:
+    response = await client.post(f"/api/app/invitations/{invitation_id}/accept", headers=headers)
     assert response.status_code == 204, response.text
 
 
@@ -128,7 +127,15 @@ async def _add_profile(
     *,
     timezone: str = "Asia/Shanghai",
     project_activity_enabled: bool = True,
+    assigned_to_me_enabled: bool = True,
     habit_reminders_enabled: bool = True,
+    quiet_hours_enabled: bool = True,
+    quiet_hours_start: time = time(22, 0),
+    quiet_hours_end: time = time(8, 0),
+    morning_brief_enabled: bool = True,
+    morning_brief_time: time = time(7, 45),
+    evening_review_enabled: bool = False,
+    evening_review_time: time = time(18, 30),
 ) -> None:
     async with SessionLocal() as db:
         db.add(
@@ -143,7 +150,15 @@ async def _add_profile(
                 timezone=timezone,
                 notifications_opt_in=True,
                 project_activity_enabled=project_activity_enabled,
+                assigned_to_me_enabled=assigned_to_me_enabled,
                 habit_reminders_enabled=habit_reminders_enabled,
+                quiet_hours_enabled=quiet_hours_enabled,
+                quiet_hours_start=quiet_hours_start,
+                quiet_hours_end=quiet_hours_end,
+                morning_brief_enabled=morning_brief_enabled,
+                morning_brief_time=morning_brief_time,
+                evening_review_enabled=evening_review_enabled,
+                evening_review_time=evening_review_time,
                 onboarding_completed_at=datetime.now(UTC),
             )
         )
@@ -223,7 +238,7 @@ async def test_task_assignment_notification_respects_preference(
     assert assigned[0]["task_id"] == task_id
     assert assigned[0]["data"]["project_id"] == project["id"]
 
-    await _add_profile(invitee.id, project_activity_enabled=False)
+    await _add_profile(invitee.id, assigned_to_me_enabled=False)
     response = await client.post(
         "/api/app/tasks",
         headers=owner.headers,
@@ -246,9 +261,7 @@ async def test_habit_reminder_scheduler_creates_and_dedupes(
     await _add_profile(user.id)
     zone = ZoneInfo("Asia/Shanghai")
     now = datetime.now(UTC)
-    reminder = (now.astimezone(zone) - timedelta(minutes=5)).time().replace(
-        second=0, microsecond=0
-    )
+    reminder = (now.astimezone(zone) - timedelta(minutes=5)).time().replace(second=0, microsecond=0)
     habit_id = await _add_habit(user.id, "喝水", reminder)
 
     async def own_notifications() -> list[Notification]:
@@ -305,7 +318,150 @@ async def test_notification_preferences_update(
     assert profile["project_activity_enabled"] is False
     assert profile["task_reminders_enabled"] is True
 
-    empty = await client.patch(
-        "/api/app/profile/notifications", headers=user.headers, json={}
-    )
+    empty = await client.patch("/api/app/profile/notifications", headers=user.headers, json={})
     assert empty.status_code == 422
+
+
+async def test_notification_preferences_roundtrip_extended(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    await _add_profile(user.id)
+
+    response = await client.patch(
+        "/api/app/profile/notifications",
+        headers=user.headers,
+        json={
+            "mentions_enabled": False,
+            "comments_enabled": True,
+            "assigned_to_me_enabled": False,
+            "quiet_hours_enabled": False,
+            "quiet_hours_start": "23:00",
+            "quiet_hours_end": "07:30",
+            "morning_brief_enabled": False,
+            "morning_brief_time": "08:10",
+            "evening_review_enabled": True,
+            "evening_review_time": "21:00",
+        },
+    )
+    assert response.status_code == 200, response.text
+    profile = response.json()["profile"]
+    assert profile["mentions_enabled"] is False
+    assert profile["comments_enabled"] is True
+    assert profile["assigned_to_me_enabled"] is False
+    assert profile["quiet_hours_enabled"] is False
+    assert profile["quiet_hours_start"] == "23:00"
+    assert profile["quiet_hours_end"] == "07:30"
+    assert profile["morning_brief_enabled"] is False
+    assert profile["morning_brief_time"] == "08:10"
+    assert profile["evening_review_enabled"] is True
+    assert profile["evening_review_time"] == "21:00"
+
+    conflict = await client.patch(
+        "/api/app/profile/notifications",
+        headers=user.headers,
+        json={"quiet_hours_start": "09:00", "quiet_hours_end": "09:00"},
+    )
+    assert conflict.status_code == 422
+
+
+async def test_task_reminder_respects_quiet_hours(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    await _add_profile(user.id)
+    zone = ZoneInfo("Asia/Shanghai")
+    tomorrow = datetime.now(zone).date() + timedelta(days=1)
+
+    response = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "夜间提醒",
+            "scheduled_on": tomorrow.isoformat(),
+            "scheduled_time": "23:00",
+            "reminder": "at_time",
+        },
+    )
+    assert response.status_code == 201, response.text
+    remind_at = datetime.fromisoformat(response.json()["remind_at"])
+    expected = datetime.combine(tomorrow + timedelta(days=1), time(8, 0), tzinfo=zone)
+    assert remind_at == expected.astimezone(UTC)
+
+    toggled = await client.patch(
+        "/api/app/profile/notifications",
+        headers=user.headers,
+        json={"quiet_hours_enabled": False},
+    )
+    assert toggled.status_code == 200, toggled.text
+    task_id = response.json()["id"]
+    task = await client.get(f"/api/app/tasks/{task_id}", headers=user.headers)
+    assert task.status_code == 200, task.text
+    remind_at = datetime.fromisoformat(task.json()["remind_at"])
+    assert remind_at == datetime.combine(tomorrow, time(23, 0), tzinfo=zone).astimezone(UTC)
+
+
+async def test_habit_reminder_respects_quiet_hours(
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    await _add_profile(user.id)
+    zone = ZoneInfo("Asia/Shanghai")
+    habit_id = await _add_habit(user.id, "睡前拉伸", time(23, 0))
+    quiet_moment = datetime.combine(
+        datetime.now(zone).date() + timedelta(days=1), time(23, 0), tzinfo=zone
+    )
+    await process_due_habit_reminders(now=quiet_moment.astimezone(UTC))
+    async with SessionLocal() as db:
+        assert (
+            await db.scalar(
+                select(func.count(Notification.id)).where(
+                    Notification.app_user_id == user.id,
+                    Notification.data["habit_id"].astext == str(habit_id),
+                )
+            )
+        ) == 0
+
+    after_quiet = quiet_moment + timedelta(hours=9)
+    await process_due_habit_reminders(now=after_quiet.astimezone(UTC))
+    async with SessionLocal() as db:
+        items = list(
+            (
+                await db.scalars(select(Notification).where(Notification.app_user_id == user.id))
+            ).all()
+        )
+    assert len(items) == 1
+    assert items[0].kind == "habit_reminder"
+
+
+async def test_morning_brief_scheduler_creates_and_dedupes(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    await _add_profile(user.id, morning_brief_time=time(7, 45))
+    zone = ZoneInfo("Asia/Shanghai")
+    today = datetime.now(zone).date()
+    response = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "写周报", "scheduled_on": today.isoformat()},
+    )
+    assert response.status_code == 201, response.text
+
+    moment = datetime.combine(today, time(7, 45), tzinfo=zone) + timedelta(seconds=30)
+    await process_due_briefs(now=moment.astimezone(UTC))
+    await process_due_briefs(now=moment.astimezone(UTC))
+
+    async with SessionLocal() as db:
+        items = list(
+            (
+                await db.scalars(select(Notification).where(Notification.app_user_id == user.id))
+            ).all()
+        )
+    assert len(items) == 1
+    assert items[0].kind == "morning_brief"
+    assert items[0].title == "今日简报"
+    assert "1 项待办" in items[0].body

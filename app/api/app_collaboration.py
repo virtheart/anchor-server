@@ -110,7 +110,7 @@ async def _can_moderate(db: AsyncSession, task: Task, user_id: UUID) -> bool:
 
 
 async def _comment_recipients(
-    db: AsyncSession, task: Task, actor_id: UUID
+    db: AsyncSession, task: Task, actor_id: UUID, body: str
 ) -> list[UUID]:
     recipients: set[UUID] = {task.app_user_id}
     if task.assignee_user_id is not None:
@@ -125,14 +125,30 @@ async def _comment_recipients(
     recipients.discard(actor_id)
     if not recipients:
         return []
-    enabled = await db.scalars(
-        select(AppUserProfile.app_user_id).where(
-            AppUserProfile.app_user_id.in_(recipients),
-            AppUserProfile.project_activity_enabled.is_(True),
+    rows = (
+        await db.execute(
+            select(
+                AppUserProfile.app_user_id,
+                AppUserProfile.project_activity_enabled,
+                AppUserProfile.comments_enabled,
+                AppUserProfile.mentions_enabled,
+                AppUser.display_name,
+            )
+            .join(AppUser, AppUser.id == AppUserProfile.app_user_id)
+            .where(AppUserProfile.app_user_id.in_(recipients))
         )
-    )
-    allowed = set(enabled.all())
-    return [user_id for user_id in recipients if user_id in allowed]
+    ).all()
+    allowed: list[UUID] = []
+    for user_id, activity, comments, mentions, display_name in rows:
+        if not activity:
+            continue
+        mentioned = bool(display_name) and f"@{display_name}" in body
+        if mentioned and not mentions:
+            continue
+        if not mentioned and not comments:
+            continue
+        allowed.append(user_id)
+    return allowed
 
 
 @router.get("/tasks/{task_id}/comments", response_model=list[CommentOut])
@@ -196,7 +212,7 @@ async def create_comment(
 
     excerpt = payload.body if len(payload.body) <= 60 else f"{payload.body[:60]}…"
     emitted = []
-    for recipient_id in await _comment_recipients(db, task, auth.user.id):
+    for recipient_id in await _comment_recipients(db, task, auth.user.id, payload.body):
         item = await emit_notification(
             db,
             app_user_id=recipient_id,

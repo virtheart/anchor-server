@@ -34,7 +34,14 @@ async def _create_user() -> CollabUser:
         user = AppUser(email=email, display_name="协作测试")
         db.add(user)
         await db.flush()
-        db.add(AppUserProfile(app_user_id=user.id, age=30, gender="undisclosed"))
+        db.add(
+            AppUserProfile(
+                app_user_id=user.id,
+                age=30,
+                gender="undisclosed",
+                comments_enabled=True,
+            )
+        )
         session = AppUserSession(
             app_user_id=user.id,
             refresh_token_hash=secrets.token_hex(32),
@@ -107,9 +114,7 @@ async def test_comments_permissions_and_notifications(
     outsider = await make_user()
     project = await _create_project(client, owner.headers)
     await _add_member(UUID(project["id"]), member.id)
-    task = await _create_task(
-        client, owner.headers, project_id=UUID(project["id"]), title="写周报"
-    )
+    task = await _create_task(client, owner.headers, project_id=UUID(project["id"]), title="写周报")
     url = f"/api/app/tasks/{task['id']}/comments"
 
     response = await client.post(url, headers=member.headers, json={"body": "  收到，今晚给  "})
@@ -127,23 +132,15 @@ async def test_comments_permissions_and_notifications(
         await client.post(url, headers=outsider.headers, json={"body": "越权"})
     ).status_code == 404
 
-    notifications = (
-        await client.get("/api/app/notifications", headers=owner.headers)
-    ).json()
-    comment_items = [
-        item for item in notifications["items"] if item["kind"] == "comment_added"
-    ]
+    notifications = (await client.get("/api/app/notifications", headers=owner.headers)).json()
+    comment_items = [item for item in notifications["items"] if item["kind"] == "comment_added"]
     assert len(comment_items) == 1
     assert "评论了「写周报」" in comment_items[0]["body"]
-    mine = (
-        await client.get("/api/app/notifications", headers=member.headers)
-    ).json()
+    mine = (await client.get("/api/app/notifications", headers=member.headers)).json()
     assert not [item for item in mine["items"] if item["kind"] == "comment_added"]
 
     assert (
-        await client.delete(
-            f"{url}/{comment['id']}", headers=member.headers
-        )
+        await client.delete(f"{url}/{comment['id']}", headers=member.headers)
     ).status_code == 204
     assert (await client.get(url, headers=member.headers)).json() == []
     assert (
@@ -175,9 +172,7 @@ async def test_attachment_roundtrip_and_activity(
     listing = (await client.get(f"{base}/attachments", headers=owner.headers)).json()
     assert [item["id"] for item in listing["items"]] == [attachment["id"]]
 
-    download = await client.get(
-        f"/api{attachment['download_path']}", headers=owner.headers
-    )
+    download = await client.get(f"/api{attachment['download_path']}", headers=owner.headers)
     assert download.status_code == 200
     assert download.content == b"%PDF-1.4 demo"
     assert download.headers["content-type"].startswith("application/pdf")
@@ -198,9 +193,7 @@ async def test_attachment_roundtrip_and_activity(
     assert activity[0]["actor"]["id"] == str(owner.id)
 
     assert (
-        await client.delete(
-            f"/api/app/attachments/{attachment['id']}", headers=owner.headers
-        )
+        await client.delete(f"/api/app/attachments/{attachment['id']}", headers=owner.headers)
     ).status_code == 204
     assert (await client.get(f"{base}/attachments", headers=owner.headers)).json()["items"] == []
     assert (
@@ -222,7 +215,64 @@ async def test_attachment_rejects_empty_upload(
     assert response.status_code == 400
 
     async with SessionLocal() as db:
-        stored = await db.scalars(
-            select(Task).where(Task.id == UUID(task["id"]))
-        )
+        stored = await db.scalars(select(Task).where(Task.id == UUID(task["id"])))
         assert stored.first() is not None
+
+
+async def test_comment_notifications_follow_mention_and_comment_preferences(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[CollabUser]],
+) -> None:
+    owner = await make_user()
+    member = await make_user()
+    project = await _create_project(client, owner.headers, name="偏好项目")
+    await _add_member(UUID(project["id"]), member.id)
+    task = await _create_task(
+        client, owner.headers, project_id=UUID(project["id"]), title="偏好任务"
+    )
+    url = f"/api/app/tasks/{task['id']}/comments"
+
+    async with SessionLocal() as db:
+        user = await db.get(AppUser, owner.id)
+        assert user is not None
+        user.display_name = "OwnerA"
+        await db.commit()
+
+    response = await client.patch(
+        "/api/app/profile/notifications",
+        headers=owner.headers,
+        json={"comments_enabled": False, "mentions_enabled": True},
+    )
+    assert response.status_code == 200, response.text
+
+    async def comment(body: str) -> None:
+        response = await client.post(url, headers=member.headers, json={"body": body})
+        assert response.status_code == 201, response.text
+
+    async def comment_count() -> int:
+        items = (await client.get("/api/app/notifications", headers=owner.headers)).json()["items"]
+        return len([item for item in items if item["kind"] == "comment_added"])
+
+    await comment("普通评论")
+    assert await comment_count() == 0
+
+    await comment("@OwnerA 请确认")
+    assert await comment_count() == 1
+
+    response = await client.patch(
+        "/api/app/profile/notifications",
+        headers=owner.headers,
+        json={"mentions_enabled": False},
+    )
+    assert response.status_code == 200, response.text
+    await comment("@OwnerA 再看下")
+    assert await comment_count() == 1
+
+    response = await client.patch(
+        "/api/app/profile/notifications",
+        headers=owner.headers,
+        json={"comments_enabled": True},
+    )
+    assert response.status_code == 200, response.text
+    await comment("普通评论 2")
+    assert await comment_count() == 2

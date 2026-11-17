@@ -66,6 +66,16 @@ class AppUserProfileSummary(BaseModel):
     task_reminders_enabled: bool
     habit_reminders_enabled: bool
     project_activity_enabled: bool
+    mentions_enabled: bool
+    comments_enabled: bool
+    assigned_to_me_enabled: bool
+    quiet_hours_enabled: bool
+    quiet_hours_start: time
+    quiet_hours_end: time
+    morning_brief_enabled: bool
+    morning_brief_time: time
+    evening_review_enabled: bool
+    evening_review_time: time
     onboarding_completed_at: datetime | None
 
 
@@ -435,6 +445,16 @@ async def get_app_user_detail(
                 task_reminders_enabled=profile.task_reminders_enabled,
                 habit_reminders_enabled=profile.habit_reminders_enabled,
                 project_activity_enabled=profile.project_activity_enabled,
+                mentions_enabled=profile.mentions_enabled,
+                comments_enabled=profile.comments_enabled,
+                assigned_to_me_enabled=profile.assigned_to_me_enabled,
+                quiet_hours_enabled=profile.quiet_hours_enabled,
+                quiet_hours_start=profile.quiet_hours_start,
+                quiet_hours_end=profile.quiet_hours_end,
+                morning_brief_enabled=profile.morning_brief_enabled,
+                morning_brief_time=profile.morning_brief_time,
+                evening_review_enabled=profile.evening_review_enabled,
+                evening_review_time=profile.evening_review_time,
                 onboarding_completed_at=profile.onboarding_completed_at,
             )
             if profile is not None

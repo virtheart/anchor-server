@@ -78,6 +78,16 @@ class AppProfileOut(BaseModel):
     task_reminders_enabled: bool
     habit_reminders_enabled: bool
     project_activity_enabled: bool
+    mentions_enabled: bool
+    comments_enabled: bool
+    assigned_to_me_enabled: bool
+    quiet_hours_enabled: bool
+    quiet_hours_start: str
+    quiet_hours_end: str
+    morning_brief_enabled: bool
+    morning_brief_time: str
+    evening_review_enabled: bool
+    evening_review_time: str
     onboarding_version: int
     onboarding_completed_at: datetime | None
 
@@ -95,6 +105,16 @@ class AppProfileOut(BaseModel):
             task_reminders_enabled=profile.task_reminders_enabled,
             habit_reminders_enabled=profile.habit_reminders_enabled,
             project_activity_enabled=profile.project_activity_enabled,
+            mentions_enabled=profile.mentions_enabled,
+            comments_enabled=profile.comments_enabled,
+            assigned_to_me_enabled=profile.assigned_to_me_enabled,
+            quiet_hours_enabled=profile.quiet_hours_enabled,
+            quiet_hours_start=profile.quiet_hours_start.strftime("%H:%M"),
+            quiet_hours_end=profile.quiet_hours_end.strftime("%H:%M"),
+            morning_brief_enabled=profile.morning_brief_enabled,
+            morning_brief_time=profile.morning_brief_time.strftime("%H:%M"),
+            evening_review_enabled=profile.evening_review_enabled,
+            evening_review_time=profile.evening_review_time.strftime("%H:%M"),
             onboarding_version=profile.onboarding_version,
             onboarding_completed_at=profile.onboarding_completed_at,
         )
@@ -234,11 +254,27 @@ class NotificationSettingsUpdate(BaseModel):
     task_reminders_enabled: bool | None = None
     habit_reminders_enabled: bool | None = None
     project_activity_enabled: bool | None = None
+    mentions_enabled: bool | None = None
+    comments_enabled: bool | None = None
+    assigned_to_me_enabled: bool | None = None
+    quiet_hours_enabled: bool | None = None
+    quiet_hours_start: time | None = None
+    quiet_hours_end: time | None = None
+    morning_brief_enabled: bool | None = None
+    morning_brief_time: time | None = None
+    evening_review_enabled: bool | None = None
+    evening_review_time: time | None = None
 
     @model_validator(mode="after")
     def require_one_field(self) -> "NotificationSettingsUpdate":
         if self.model_fields_set == set():
             raise ValueError("至少需要设置一项通知偏好")
+        if (
+            self.quiet_hours_start is not None
+            and self.quiet_hours_end is not None
+            and self.quiet_hours_start == self.quiet_hours_end
+        ):
+            raise ValueError("免打扰开始与结束时间不能相同")
         return self
 
 
@@ -257,6 +293,33 @@ async def update_notification_settings(
         profile.habit_reminders_enabled = payload.habit_reminders_enabled
     if payload.project_activity_enabled is not None:
         profile.project_activity_enabled = payload.project_activity_enabled
+    if payload.mentions_enabled is not None:
+        profile.mentions_enabled = payload.mentions_enabled
+    if payload.comments_enabled is not None:
+        profile.comments_enabled = payload.comments_enabled
+    if payload.assigned_to_me_enabled is not None:
+        profile.assigned_to_me_enabled = payload.assigned_to_me_enabled
+    if payload.quiet_hours_enabled is not None:
+        profile.quiet_hours_enabled = payload.quiet_hours_enabled
+    if payload.quiet_hours_start is not None:
+        profile.quiet_hours_start = payload.quiet_hours_start
+    if payload.quiet_hours_end is not None:
+        profile.quiet_hours_end = payload.quiet_hours_end
+    if profile.quiet_hours_start == profile.quiet_hours_end:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="免打扰开始与结束时间不能相同",
+        )
+    if payload.morning_brief_enabled is not None:
+        profile.morning_brief_enabled = payload.morning_brief_enabled
+    if payload.morning_brief_time is not None:
+        profile.morning_brief_time = payload.morning_brief_time
+    if payload.evening_review_enabled is not None:
+        profile.evening_review_enabled = payload.evening_review_enabled
+    if payload.evening_review_time is not None:
+        profile.evening_review_time = payload.evening_review_time
+    if {"quiet_hours_enabled", "quiet_hours_start", "quiet_hours_end"} & payload.model_fields_set:
+        await recompute_user_reminders(db, auth.user.id)
     await db.commit()
     return await load_me(db, auth.user)
 
