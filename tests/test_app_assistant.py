@@ -5,12 +5,13 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select
 
 from app.core.app_tokens import create_access_token
 from app.core.config import settings
 from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserProfile, AppUserSession
+from app.models.assistant import AssistantUsage
 from app.services import assistant as assistant_service
 
 
@@ -256,3 +257,233 @@ async def test_plan_daily_quota(
     second = await client.post("/api/app/assistant/plan", headers=user.headers, json={})
     assert second.status_code == 429
     assert "次数已用完" in second.json()["detail"]
+
+
+async def test_chat_validates_actions_and_records_usage(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = await make_user()
+    day = date.today()
+    task = await _create_task(
+        client,
+        user.headers,
+        title="准备周会",
+        priority=2,
+        duration=45,
+        day=day.isoformat(),
+    )
+
+    async def _fake(_: str) -> object:
+        return {
+            "reply": "把周会准备挪到明天上午，并优先处理。",
+            "actions": [
+                {
+                    "type": "move_task",
+                    "task_id": task["id"],
+                    "scheduled_on": (day + timedelta(days=1)).isoformat(),
+                    "scheduled_time": "09:30",
+                },
+                {"type": "set_priority", "task_id": task["id"], "priority": 1},
+                {"type": "complete_task", "task_id": task["id"]},
+                {
+                    "type": "create_task",
+                    "title": "补充会议材料",
+                    "scheduled_on": (day + timedelta(days=1)).isoformat(),
+                    "priority": 2,
+                },
+                {"type": "move_task", "task_id": str(uuid4()), "scheduled_on": day.isoformat()},
+            ],
+        }
+
+    monkeypatch.setattr(assistant_service, "_call_deepseek", _fake)
+
+    response = await client.post(
+        "/api/app/assistant/chat",
+        headers=user.headers,
+        json={"messages": [{"role": "user", "content": "帮我把周会准备挪到明天"}]},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source"] == "deepseek"
+    assert data["reply"].startswith("把周会准备")
+    assert [action["type"] for action in data["actions"]] == [
+        "move_task",
+        "set_priority",
+        "complete_task",
+        "create_task",
+    ]
+    assert data["actions"][0]["scheduled_on"] == (day + timedelta(days=1)).isoformat()
+    assert data["actions"][0]["scheduled_time"] == "09:30"
+    assert data["actions"][3]["project_id"] is None
+
+    async with SessionLocal() as db:
+        count = await db.scalar(
+            select(func.count())
+            .select_from(AssistantUsage)
+            .where(AssistantUsage.app_user_id == user.id, AssistantUsage.kind == "chat")
+        )
+    assert count == 1
+
+
+async def test_chat_falls_back_when_model_unavailable(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+) -> None:
+    user = await make_user()
+    await _create_task(
+        client,
+        user.headers,
+        title="写周报",
+        priority=1,
+        duration=30,
+        day=date.today().isoformat(),
+    )
+    response = await client.post(
+        "/api/app/assistant/chat",
+        headers=user.headers,
+        json={"messages": [{"role": "user", "content": "今天先做什么？"}]},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source"] == "heuristic"
+    assert data["actions"] == []
+    assert "写周报" in data["reply"]
+
+
+async def test_breakdown_uses_task_and_steps(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = await make_user()
+    task = await _create_task(
+        client,
+        user.headers,
+        title="准备产品评审",
+        priority=1,
+        duration=60,
+        day=date.today().isoformat(),
+    )
+
+    async def _fake(_: str) -> object:
+        return {
+            "summary": "先梳理目标，再收集材料，最后彩排。",
+            "steps": [
+                {"title": "梳理评审目标", "minutes": 15},
+                {"title": "收集数据与截图", "minutes": 30},
+                {"title": "彩排演示", "minutes": 20},
+            ],
+        }
+
+    monkeypatch.setattr(assistant_service, "_call_deepseek", _fake)
+    response = await client.post(
+        "/api/app/assistant/breakdown",
+        headers=user.headers,
+        json={"task_id": task["id"]},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source"] == "deepseek"
+    assert data["task_id"] == task["id"]
+    assert [step["title"] for step in data["steps"]] == [
+        "梳理评审目标",
+        "收集数据与截图",
+        "彩排演示",
+    ]
+
+
+async def test_breakdown_rejects_foreign_task(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+) -> None:
+    owner = await make_user()
+    other = await make_user()
+    task = await _create_task(
+        client,
+        owner.headers,
+        title="私有任务",
+        priority=2,
+        duration=30,
+        day=date.today().isoformat(),
+    )
+    response = await client.post(
+        "/api/app/assistant/breakdown",
+        headers=other.headers,
+        json={"task_id": task["id"]},
+    )
+    assert response.status_code == 404
+
+
+async def test_brain_dump_drops_unknown_project_and_date(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = await make_user()
+
+    async def _fake(_: str) -> object:
+        return {
+            "tasks": [
+                {
+                    "title": "给客户回电话",
+                    "scheduled_on": (date.today() + timedelta(days=1)).isoformat(),
+                    "scheduled_time": "10:00",
+                    "priority": 2,
+                    "project_id": str(uuid4()),
+                },
+                {"title": "整理报销", "scheduled_on": "not-a-date", "priority": 9},
+            ]
+        }
+
+    monkeypatch.setattr(assistant_service, "_call_deepseek", _fake)
+    response = await client.post(
+        "/api/app/assistant/brain-dump",
+        headers=user.headers,
+        json={"text": "明天十点给客户回电话；整理报销"},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source"] == "deepseek"
+    assert [task["title"] for task in data["tasks"]] == ["给客户回电话", "整理报销"]
+    assert data["tasks"][0]["project_id"] is None
+    assert data["tasks"][0]["scheduled_time"] == "10:00"
+    assert data["tasks"][1]["scheduled_on"] is None
+    assert data["tasks"][1]["priority"] == 4
+
+
+async def test_rebalance_keeps_only_owned_moves(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = await make_user()
+    today = date.today()
+    first = await _create_task(
+        client, user.headers, title="重任务", priority=2, duration=120, day=today.isoformat()
+    )
+    await _create_task(
+        client, user.headers, title="轻任务", priority=4, duration=30, day=today.isoformat()
+    )
+    target = (today + timedelta(days=2)).isoformat()
+
+    async def _fake(_: str) -> object:
+        return {
+            "summary": "把重任务挪到后天。",
+            "moves": [
+                {"task_id": first["id"], "scheduled_on": target},
+                {"task_id": str(uuid4()), "scheduled_on": target},
+                {"task_id": first["id"], "scheduled_on": today.isoformat()},
+            ],
+        }
+
+    monkeypatch.setattr(assistant_service, "_call_deepseek", _fake)
+    response = await client.post("/api/app/assistant/rebalance", headers=user.headers)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source"] == "deepseek"
+    assert len(data["moves"]) == 1
+    assert data["moves"][0]["task_id"] == first["id"]
+    assert data["moves"][0]["from_on"] == today.isoformat()
+    assert data["moves"][0]["to_on"] == target

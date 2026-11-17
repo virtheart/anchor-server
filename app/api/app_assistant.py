@@ -1,18 +1,22 @@
 from datetime import date as Date
+from time import perf_counter
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.core.config import settings
 from app.core.db import get_session
 from app.core.redis import redis
+from app.models.assistant import AssistantUsage
 from app.services import assistant as assistant_service
 
 router = APIRouter(prefix="/app/assistant", tags=["app-assistant"])
+
+AssistantSource = Literal["deepseek", "heuristic"]
 
 
 class PlanRequest(BaseModel):
@@ -30,12 +34,92 @@ class PlanBlockOut(BaseModel):
 class PlanOut(BaseModel):
     date: Date
     summary: str
-    source: Literal["deepseek", "heuristic"]
+    source: AssistantSource
     blocks: list[PlanBlockOut]
 
 
-async def _consume_quota(user_id: UUID, day: Date) -> None:
-    key = f"assistant:plan:{user_id}:{day.isoformat()}"
+class ChatMessageIn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    messages: list[ChatMessageIn] = Field(min_length=1, max_length=10)
+
+
+class ActionOut(BaseModel):
+    type: Literal["move_task", "complete_task", "set_priority", "create_task"]
+    task_id: UUID | None = None
+    title: str | None = None
+    scheduled_on: Date | None = None
+    scheduled_time: str | None = None
+    priority: int | None = Field(default=None, ge=1, le=4)
+    project_id: UUID | None = None
+
+
+class ChatOut(BaseModel):
+    reply: str
+    actions: list[ActionOut]
+    source: AssistantSource
+
+
+class BreakdownRequest(BaseModel):
+    task_id: UUID | None = None
+    title: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=4000)
+
+    @model_validator(mode="after")
+    def require_target(self) -> "BreakdownRequest":
+        if self.task_id is None and not (self.title or "").strip():
+            raise ValueError("请选择或输入要拆解的任务")
+        return self
+
+
+class BreakdownStepOut(BaseModel):
+    title: str
+    minutes: int
+
+
+class BreakdownOut(BaseModel):
+    task_id: UUID | None = None
+    summary: str
+    steps: list[BreakdownStepOut]
+    source: AssistantSource
+
+
+class BrainDumpRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class DumpTaskOut(BaseModel):
+    title: str
+    scheduled_on: Date | None = None
+    scheduled_time: str | None = None
+    priority: int = Field(ge=1, le=4)
+    project_id: UUID | None = None
+
+
+class BrainDumpOut(BaseModel):
+    tasks: list[DumpTaskOut]
+    source: AssistantSource
+
+
+class RebalanceMoveOut(BaseModel):
+    task_id: UUID
+    title: str
+    from_on: Date
+    to_on: Date
+    scheduled_time: str | None = None
+
+
+class RebalanceOut(BaseModel):
+    summary: str
+    moves: list[RebalanceMoveOut]
+    source: AssistantSource
+
+
+async def _consume_quota(user_id: UUID, kind: str, day: Date) -> None:
+    key = f"assistant:{kind}:{user_id}:{day.isoformat()}"
     try:
         count = await redis.incr(key)
         if count == 1:
@@ -45,8 +129,28 @@ async def _consume_quota(user_id: UUID, day: Date) -> None:
     if count > settings.assistant_daily_limit:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="今天的 AI 计划次数已用完，请明天再试",
+            detail="今天的 AI 助手次数已用完，请明天再试",
         )
+
+
+async def _record_usage(
+    db: AsyncSession,
+    *,
+    user_id: UUID,
+    kind: str,
+    source: str,
+    started: float,
+) -> None:
+    db.add(
+        AssistantUsage(
+            app_user_id=user_id,
+            kind=kind,
+            source=source,
+            model=settings.deepseek_model if source == "deepseek" else None,
+            duration_ms=int((perf_counter() - started) * 1000),
+        )
+    )
+    await db.commit()
 
 
 @router.post("/plan", response_model=PlanOut)
@@ -56,8 +160,16 @@ async def create_plan(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> PlanOut:
     day = payload.date or Date.today()
-    await _consume_quota(auth.user.id, day)
+    await _consume_quota(auth.user.id, "plan", day)
+    started = perf_counter()
     result = await assistant_service.generate_plan(db, auth.user.id, day)
+    await _record_usage(
+        db,
+        user_id=auth.user.id,
+        kind="plan",
+        source=result.source,
+        started=started,
+    )
     return PlanOut(
         date=day,
         summary=result.summary,
@@ -72,4 +184,112 @@ async def create_plan(
             )
             for block in result.blocks
         ],
+    )
+
+
+@router.post("/chat", response_model=ChatOut)
+async def create_chat(
+    payload: ChatRequest,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> ChatOut:
+    await _consume_quota(auth.user.id, "chat", Date.today())
+    started = perf_counter()
+    reply, actions, source = await assistant_service.chat(
+        db,
+        auth.user.id,
+        [(message.role, message.content) for message in payload.messages],
+    )
+    await _record_usage(
+        db,
+        user_id=auth.user.id,
+        kind="chat",
+        source=source,
+        started=started,
+    )
+    return ChatOut(
+        reply=reply,
+        actions=[ActionOut(**action) for action in actions],
+        source=source,
+    )
+
+
+@router.post("/breakdown", response_model=BreakdownOut)
+async def create_breakdown(
+    payload: BreakdownRequest,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> BreakdownOut:
+    await _consume_quota(auth.user.id, "breakdown", Date.today())
+    started = perf_counter()
+    try:
+        summary, steps, source, task = await assistant_service.breakdown(
+            db,
+            auth.user.id,
+            task_id=payload.task_id,
+            title=payload.title,
+            description=payload.description,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    await _record_usage(
+        db,
+        user_id=auth.user.id,
+        kind="breakdown",
+        source=source,
+        started=started,
+    )
+    return BreakdownOut(
+        task_id=task.id if task else None,
+        summary=summary,
+        steps=[BreakdownStepOut(**step) for step in steps],
+        source=source,
+    )
+
+
+@router.post("/brain-dump", response_model=BrainDumpOut)
+async def create_brain_dump(
+    payload: BrainDumpRequest,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> BrainDumpOut:
+    await _consume_quota(auth.user.id, "brain_dump", Date.today())
+    started = perf_counter()
+    tasks, source = await assistant_service.brain_dump(db, auth.user.id, payload.text)
+    await _record_usage(
+        db,
+        user_id=auth.user.id,
+        kind="brain_dump",
+        source=source,
+        started=started,
+    )
+    return BrainDumpOut(
+        tasks=[DumpTaskOut(**task) for task in tasks],
+        source=source,
+    )
+
+
+@router.post("/rebalance", response_model=RebalanceOut)
+async def create_rebalance(
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> RebalanceOut:
+    await _consume_quota(auth.user.id, "rebalance", Date.today())
+    started = perf_counter()
+    summary, moves, source = await assistant_service.rebalance(db, auth.user.id)
+    await _record_usage(
+        db,
+        user_id=auth.user.id,
+        kind="rebalance",
+        source=source,
+        started=started,
+    )
+    return RebalanceOut(
+        summary=summary,
+        moves=[RebalanceMoveOut(**move) for move in moves],
+        source=source,
     )
