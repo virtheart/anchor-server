@@ -23,6 +23,7 @@ from app.services.alipay_oauth import (
     fetch_identity,
 )
 from app.services.alipay_settings import AlipayOAuthSettings
+from app.services.douyin_settings import DouyinOAuthSettings
 from app.services.oauth_settings import XiaomiOAuthSettings
 from app.services.oauth_tickets import OAuthTicketInvalid, PendingOAuthAccount
 
@@ -264,22 +265,22 @@ class StubSession:
                 obj.id = uuid4()
 
 
-async def test_find_alipay_identity_scopes_by_provider():
+async def test_find_identity_scopes_by_provider():
     user = AppUser(id=uuid4(), display_name="Anchor 用户")
     stored = AppUserIdentity(
         app_user_id=user.id, provider="alipay", provider_user_id="open-1"
     )
     db = StubSession([StubResult((stored, user))])
 
-    row = await app_oauth._find_alipay_identity(db, "open-1")
+    row = await app_oauth._find_identity(db, "alipay", "open-1")
 
     assert row == (stored, user)
 
 
-async def test_find_alipay_identity_returns_none_when_unbound():
+async def test_find_identity_returns_none_when_unbound():
     db = StubSession([StubResult(None)])
 
-    row = await app_oauth._find_alipay_identity(db, "open-1")
+    row = await app_oauth._find_identity(db, "alipay", "open-1")
 
     assert row is None
     assert db.added == []
@@ -687,13 +688,22 @@ async def test_providers_reports_configured_channels(
     async def xiaomi(session: Any) -> XiaomiOAuthSettings:
         return XiaomiOAuthSettings()
 
+    async def douyin(session: Any) -> DouyinOAuthSettings:
+        return DouyinOAuthSettings()
+
     monkeypatch.setattr(app_oauth, "get_alipay_settings", alipay)
     monkeypatch.setattr(app_oauth, "get_xiaomi_settings", xiaomi)
+    monkeypatch.setattr(app_oauth, "get_douyin_settings", douyin)
 
     response = await api_client.get("/api/auth/oauth/providers")
 
     assert response.status_code == status.HTTP_200_OK
-    assert response.json() == {"xiaomi": False, "alipay": True, "wechat": False}
+    assert response.json() == {
+        "xiaomi": False,
+        "alipay": True,
+        "douyin": False,
+        "wechat": False,
+    }
 
 
 def test_admin_settings_routes_registered():

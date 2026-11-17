@@ -6,6 +6,7 @@ from app.api.admin import (
     assistant_usage,
     auth,
     auth_settings,
+    douyin_settings,
     email_settings,
     feedback,
     membership,
@@ -23,6 +24,7 @@ router.include_router(email_settings.router)
 router.include_router(sms_settings.router)
 router.include_router(oauth_settings.router)
 router.include_router(alipay_settings.router)
+router.include_router(douyin_settings.router)
 router.include_router(app_users.router)
 router.include_router(feedback.router)
 router.include_router(membership.router)

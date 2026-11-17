@@ -59,7 +59,7 @@ class PendingOAuthAccount:
             provider = str(data["provider"])
             provider_user_id = str(data["provider_user_id"])
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-            raise OAuthTicketInvalid("登录信息已失效，请重新使用支付宝登录") from exc
+            raise OAuthTicketInvalid("登录信息已失效，请重新登录") from exc
         claims = data.get("claims")
         return cls(
             provider=provider,
@@ -91,7 +91,7 @@ async def read_ticket(ticket: str) -> PendingOAuthAccount:
         logger.error("redis unavailable while reading oauth ticket", exc_info=True)
         raise OAuthTicketUnavailable("登录服务暂不可用，请稍后再试") from exc
     if raw is None:
-        raise OAuthTicketInvalid("登录信息已失效，请重新使用支付宝登录")
+        raise OAuthTicketInvalid("登录信息已失效，请重新登录")
     return PendingOAuthAccount.from_json(raw)
 
 
