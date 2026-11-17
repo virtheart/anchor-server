@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.notification import Notification
 from app.services.notification_hub import notification_hub
+from app.services.push import enqueue_notification_push
 
 
 async def emit_notification(
@@ -88,3 +89,5 @@ async def publish_notifications(
         await notification_hub.publish(
             user_id, {"type": "unread", "unread_count": int(counts.get(user_id, 0))}
         )
+    for item in items:
+        await enqueue_notification_push(item)

@@ -7,7 +7,6 @@
 import asyncio
 import logging
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -22,6 +21,7 @@ from app.models.habit import Habit, HabitCheckIn
 from app.models.notification import Notification
 from app.models.task import Task
 from app.services.notification_hub import notification_hub
+from app.services.notifications import publish_notifications
 
 logger = logging.getLogger(__name__)
 
@@ -96,20 +96,6 @@ def compute_remind_at(
     )
     local_moment = quiet_shift(local_moment, quiet_window)
     return (local_moment - offset).astimezone(UTC)
-
-
-def notification_payload(notification: Notification) -> dict[str, Any]:
-    return {
-        "id": str(notification.id),
-        "kind": notification.kind,
-        "title": notification.title,
-        "body": notification.body,
-        "task_id": str(notification.task_id) if notification.task_id else None,
-        "data": notification.data or {},
-        "scheduled_for": notification.scheduled_for.isoformat(),
-        "read_at": notification.read_at.isoformat() if notification.read_at else None,
-        "created_at": notification.created_at.isoformat(),
-    }
 
 
 async def unread_count(db: AsyncSession, user_id: UUID) -> int:
@@ -212,28 +198,7 @@ async def process_due_reminders(*, now: datetime | None = None) -> int:
         if not inserted:
             return 0
 
-        user_ids = {item.app_user_id for item in inserted}
-        counts = dict(
-            (
-                await db.execute(
-                    select(Notification.app_user_id, func.count(Notification.id))
-                    .where(
-                        Notification.app_user_id.in_(user_ids),
-                        Notification.read_at.is_(None),
-                    )
-                    .group_by(Notification.app_user_id)
-                )
-            ).all()
-        )
-        for item in inserted:
-            await notification_hub.publish(
-                item.app_user_id,
-                {"type": "notification", "notification": notification_payload(item)},
-            )
-        for user_id in user_ids:
-            await notification_hub.publish(
-                user_id, {"type": "unread", "unread_count": int(counts.get(user_id, 0))}
-            )
+        await publish_notifications(db, list(inserted))
         logger.info("提醒调度：新增 %s 条通知", len(inserted))
         return len(inserted)
 
@@ -360,28 +325,7 @@ async def process_due_habit_reminders(*, now: datetime | None = None) -> int:
         if not inserted:
             return 0
 
-        user_ids = {item.app_user_id for item in inserted}
-        counts = dict(
-            (
-                await db.execute(
-                    select(Notification.app_user_id, func.count(Notification.id))
-                    .where(
-                        Notification.app_user_id.in_(user_ids),
-                        Notification.read_at.is_(None),
-                    )
-                    .group_by(Notification.app_user_id)
-                )
-            ).all()
-        )
-        for item in inserted:
-            await notification_hub.publish(
-                item.app_user_id,
-                {"type": "notification", "notification": notification_payload(item)},
-            )
-        for user_id in user_ids:
-            await notification_hub.publish(
-                user_id, {"type": "unread", "unread_count": int(counts.get(user_id, 0))}
-            )
+        await publish_notifications(db, list(inserted))
         logger.info("习惯提醒调度：新增 %s 条通知", len(inserted))
         return len(inserted)
 
@@ -505,28 +449,7 @@ async def process_due_briefs(*, now: datetime | None = None) -> int:
         if not inserted:
             return 0
 
-        user_ids = {item.app_user_id for item in inserted}
-        counts = dict(
-            (
-                await db.execute(
-                    select(Notification.app_user_id, func.count(Notification.id))
-                    .where(
-                        Notification.app_user_id.in_(user_ids),
-                        Notification.read_at.is_(None),
-                    )
-                    .group_by(Notification.app_user_id)
-                )
-            ).all()
-        )
-        for item in inserted:
-            await notification_hub.publish(
-                item.app_user_id,
-                {"type": "notification", "notification": notification_payload(item)},
-            )
-        for user_id in user_ids:
-            await notification_hub.publish(
-                user_id, {"type": "unread", "unread_count": int(counts.get(user_id, 0))}
-            )
+        await publish_notifications(db, list(inserted))
         logger.info("简报调度：新增 %s 条通知", len(inserted))
         return len(inserted)
 

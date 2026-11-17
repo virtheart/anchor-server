@@ -22,6 +22,7 @@ from app.core.db import SessionLocal, engine
 from app.core.logging import configure_logging
 from app.core.rabbit import declare_job_queues
 from app.models.task import Project, Task
+from app.services import push as push_service
 from app.services import search as search_service
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,8 @@ async def handle_job(payload: dict[str, Any]) -> None:
         await search_service.delete_project(_uuid(payload, "project_id"))
     elif kind == "search.reindex":
         await search_service.reindex_all()
+    elif kind == "push.notification":
+        await push_service.dispatch_notification(_uuid(payload, "notification_id"))
     else:
         raise ValueError(f"未知任务类型：{kind}")
 

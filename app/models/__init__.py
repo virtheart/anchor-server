@@ -12,6 +12,7 @@ from app.models.membership import (
     RedemptionCode,
 )
 from app.models.notification import Notification
+from app.models.push import AppDeviceToken, PushCampaign
 from app.models.settings import AppSetting
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
@@ -20,6 +21,7 @@ __all__ = [
     "AdminAuditLog",
     "AdminSession",
     "AdminUser",
+    "AppDeviceToken",
     "AppFeedback",
     "AppSetting",
     "AppUser",
@@ -38,6 +40,7 @@ __all__ = [
     "ProjectInvitation",
     "ProjectMember",
     "ProjectSection",
+    "PushCampaign",
     "RedemptionCode",
     "Task",
     "TaskActivity",

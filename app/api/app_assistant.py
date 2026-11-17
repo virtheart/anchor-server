@@ -144,13 +144,18 @@ async def _record_usage(
     kind: str,
     source: str,
     started: float,
+    usage: assistant_service.LLMUsage | None = None,
 ) -> None:
     db.add(
         AssistantUsage(
             app_user_id=user_id,
             kind=kind,
             source=source,
-            model=settings.deepseek_model if source == "deepseek" else None,
+            model=usage.model if usage and usage.model else (
+                settings.deepseek_model if source == "deepseek" else None
+            ),
+            prompt_tokens=usage.prompt_tokens if usage else None,
+            completion_tokens=usage.completion_tokens if usage else None,
             duration_ms=int((perf_counter() - started) * 1000),
         )
     )
@@ -166,13 +171,15 @@ async def create_plan(
     day = payload.date or Date.today()
     await _consume_quota(db, auth.user.id, "plan", day)
     started = perf_counter()
-    result = await assistant_service.generate_plan(db, auth.user.id, day)
+    usage = assistant_service.LLMUsage()
+    result = await assistant_service.generate_plan(db, auth.user.id, day, usage=usage)
     await _record_usage(
         db,
         user_id=auth.user.id,
         kind="plan",
         source=result.source,
         started=started,
+        usage=usage,
     )
     return PlanOut(
         date=day,
@@ -199,10 +206,12 @@ async def create_chat(
 ) -> ChatOut:
     await _consume_quota(db, auth.user.id, "chat", Date.today())
     started = perf_counter()
+    usage = assistant_service.LLMUsage()
     reply, actions, source = await assistant_service.chat(
         db,
         auth.user.id,
         [(message.role, message.content) for message in payload.messages],
+        usage=usage,
     )
     await _record_usage(
         db,
@@ -210,6 +219,7 @@ async def create_chat(
         kind="chat",
         source=source,
         started=started,
+        usage=usage,
     )
     return ChatOut(
         reply=reply,
@@ -226,6 +236,7 @@ async def create_breakdown(
 ) -> BreakdownOut:
     await _consume_quota(db, auth.user.id, "breakdown", Date.today())
     started = perf_counter()
+    usage = assistant_service.LLMUsage()
     try:
         summary, steps, source, task = await assistant_service.breakdown(
             db,
@@ -233,6 +244,7 @@ async def create_breakdown(
             task_id=payload.task_id,
             title=payload.title,
             description=payload.description,
+            usage=usage,
         )
     except LookupError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -246,6 +258,7 @@ async def create_breakdown(
         kind="breakdown",
         source=source,
         started=started,
+        usage=usage,
     )
     return BreakdownOut(
         task_id=task.id if task else None,
@@ -263,13 +276,17 @@ async def create_brain_dump(
 ) -> BrainDumpOut:
     await _consume_quota(db, auth.user.id, "brain_dump", Date.today())
     started = perf_counter()
-    tasks, source = await assistant_service.brain_dump(db, auth.user.id, payload.text)
+    usage = assistant_service.LLMUsage()
+    tasks, source = await assistant_service.brain_dump(
+        db, auth.user.id, payload.text, usage=usage
+    )
     await _record_usage(
         db,
         user_id=auth.user.id,
         kind="brain_dump",
         source=source,
         started=started,
+        usage=usage,
     )
     return BrainDumpOut(
         tasks=[DumpTaskOut(**task) for task in tasks],
@@ -284,13 +301,17 @@ async def create_rebalance(
 ) -> RebalanceOut:
     await _consume_quota(db, auth.user.id, "rebalance", Date.today())
     started = perf_counter()
-    summary, moves, source = await assistant_service.rebalance(db, auth.user.id)
+    usage = assistant_service.LLMUsage()
+    summary, moves, source = await assistant_service.rebalance(
+        db, auth.user.id, usage=usage
+    )
     await _record_usage(
         db,
         user_id=auth.user.id,
         kind="rebalance",
         source=source,
         started=started,
+        usage=usage,
     )
     return RebalanceOut(
         summary=summary,

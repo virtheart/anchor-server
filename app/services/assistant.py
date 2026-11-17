@@ -37,6 +37,13 @@ class PlanResult:
     source: str
 
 
+@dataclass(slots=True)
+class LLMUsage:
+    model: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
 def _minutes(value: time) -> int:
     return value.hour * 60 + value.minute
 
@@ -239,7 +246,27 @@ def _parse_payload(
     return summary.strip()[:240], blocks
 
 
-async def _call_deepseek(prompt: str) -> object | None:
+def _token_count(value: object) -> int | None:
+    return value if isinstance(value, int) and value >= 0 else None
+
+
+def _parse_deepseek_response(data: object, usage: LLMUsage | None) -> object | None:
+    if not isinstance(data, dict):
+        return None
+    if usage is not None:
+        raw_usage = data.get("usage")
+        raw_usage = raw_usage if isinstance(raw_usage, dict) else {}
+        model = data.get("model")
+        usage.model = model if isinstance(model, str) else settings.deepseek_model
+        usage.prompt_tokens = _token_count(raw_usage.get("prompt_tokens"))
+        usage.completion_tokens = _token_count(raw_usage.get("completion_tokens"))
+    content = data["choices"][0]["message"]["content"]
+    if not isinstance(content, str):
+        return None
+    return json.loads(content)
+
+
+async def _call_deepseek(prompt: str, usage: LLMUsage | None = None) -> object | None:
     api_key = settings.deepseek_api_key.get_secret_value()
     if not api_key:
         return None
@@ -264,21 +291,20 @@ async def _call_deepseek(prompt: str) -> object | None:
                 headers={"Authorization": f"Bearer {api_key}"},
             )
             response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
-        if not isinstance(content, str):
-            return None
-        return json.loads(content)
+            return _parse_deepseek_response(response.json(), usage)
     except Exception:
         return None
 
 
-async def generate_plan(db: AsyncSession, user_id: UUID, day: date) -> PlanResult:
+async def generate_plan(
+    db: AsyncSession, user_id: UUID, day: date, *, usage: LLMUsage | None = None
+) -> PlanResult:
     tasks = await open_tasks_for(db, user_id, day)
     start, end = await work_window(db, user_id)
     if not tasks:
         return heuristic_plan(tasks, start, end)
 
-    payload = await _call_deepseek(_prompt(day, tasks, start, end))
+    payload = await _call_deepseek(_prompt(day, tasks, start, end), usage)
     parsed = _parse_payload(payload, tasks, start, end)
     if parsed is None:
         return heuristic_plan(tasks, start, end)
@@ -531,10 +557,14 @@ def _chat_fallback(ctx: AssistantContext) -> str:
 
 
 async def chat(
-    db: AsyncSession, user_id: UUID, messages: list[tuple[str, str]]
+    db: AsyncSession,
+    user_id: UUID,
+    messages: list[tuple[str, str]],
+    *,
+    usage: LLMUsage | None = None,
 ) -> tuple[str, list[dict[str, object]], str]:
     ctx = await load_context(db, user_id)
-    payload = await _call_deepseek(_chat_prompt(ctx, messages))
+    payload = await _call_deepseek(_chat_prompt(ctx, messages), usage)
     if isinstance(payload, dict):
         reply = payload.get("reply")
         if isinstance(reply, str) and reply.strip():
@@ -600,6 +630,7 @@ async def breakdown(
     task_id: UUID | None,
     title: str | None,
     description: str | None,
+    usage: LLMUsage | None = None,
 ) -> tuple[str, list[dict[str, object]], str, Task | None]:
     task: Task | None = None
     if task_id is not None:
@@ -617,7 +648,7 @@ async def breakdown(
     final_title = (title or "").strip()
     if not final_title:
         raise ValueError("请选择或输入要拆解的任务")
-    payload = await _call_deepseek(_breakdown_prompt(final_title, description or ""))
+    payload = await _call_deepseek(_breakdown_prompt(final_title, description or ""), usage)
     parsed = _parse_steps(payload)
     if parsed is not None:
         summary, steps = parsed
@@ -709,10 +740,10 @@ def _fallback_dump_tasks(text: str) -> list[dict[str, object]]:
 
 
 async def brain_dump(
-    db: AsyncSession, user_id: UUID, text: str
+    db: AsyncSession, user_id: UUID, text: str, *, usage: LLMUsage | None = None
 ) -> tuple[list[dict[str, object]], str]:
     ctx = await load_context(db, user_id)
-    payload = await _call_deepseek(_dump_prompt(text, ctx))
+    payload = await _call_deepseek(_dump_prompt(text, ctx), usage)
     tasks = _parse_dump_tasks(payload, ctx)
     if tasks:
         return tasks, "deepseek"
@@ -833,7 +864,9 @@ def _fallback_rebalance(
     return f"从高负荷日挪出 {len(moves)} 个任务，给重点事项腾出时间。", moves
 
 
-async def rebalance(db: AsyncSession, user_id: UUID) -> tuple[str, list[dict[str, object]], str]:
+async def rebalance(
+    db: AsyncSession, user_id: UUID, *, usage: LLMUsage | None = None
+) -> tuple[str, list[dict[str, object]], str]:
     ctx = await load_context(db, user_id)
     window_end = ctx.today + timedelta(days=6)
     tasks = [
@@ -843,7 +876,7 @@ async def rebalance(db: AsyncSession, user_id: UUID) -> tuple[str, list[dict[str
     ]
     if not tasks:
         return "未来 7 天还没有排期任务，先安排几件重要的事再来看平衡。", [], "heuristic"
-    payload = await _call_deepseek(_rebalance_prompt(ctx, tasks))
+    payload = await _call_deepseek(_rebalance_prompt(ctx, tasks), usage)
     parsed = _parse_moves(payload, ctx, tasks)
     if parsed is not None:
         summary, moves = parsed
