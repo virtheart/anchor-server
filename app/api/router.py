@@ -15,6 +15,7 @@ from app.api import (
     app_oauth,
     app_password,
     app_profile,
+    app_search,
     app_sharing,
     app_tasks,
     health,
@@ -29,6 +30,7 @@ api_router.include_router(app_password.router)
 api_router.include_router(app_account.router)
 api_router.include_router(app_profile.router)
 api_router.include_router(app_tasks.router)
+api_router.include_router(app_search.router)
 api_router.include_router(app_sharing.router)
 api_router.include_router(app_notifications.router)
 api_router.include_router(app_collaboration.router)

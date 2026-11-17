@@ -13,6 +13,7 @@ from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
+from app.services import search_events
 from app.services import sharing as sharing_service
 from app.services.activity import record_activity
 from app.services.notifications import emit_notification, publish_notifications
@@ -879,6 +880,7 @@ async def create_project(
     for index, name in enumerate(DEFAULT_SECTIONS):
         db.add(ProjectSection(project_id=project.id, name=name, position=index))
     await db.commit()
+    await search_events.project_changed(project.id)
     return ProjectOut.from_model(
         await _reload_project(db, auth.user.id, project.id),
         my_role="owner",
@@ -903,6 +905,7 @@ async def update_project(
             continue
         setattr(project, field, value)
     await db.commit()
+    await search_events.project_changed(project.id)
     project = await _reload_project(db, auth.user.id, project.id)
     counts = await _project_counts(db, [project.id])
     members = await _project_member_counts(db, [project.id])
@@ -947,6 +950,7 @@ async def delete_project(
         .values(deleted_at=now)
     )
     await db.commit()
+    await search_events.project_removed(project.id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -1120,6 +1124,7 @@ async def create_task(
         data={"project_id": str(task.project_id) if task.project_id else None},
     )
     await db.commit()
+    await search_events.task_changed(task.id, series_ids={task.series_id})
     await _notify_task_assignment(db, actor=auth.user, task=task)
     return TaskOut.from_model(await _reload_task(db, auth.user.id, task.id))
 
@@ -1137,6 +1142,7 @@ async def update_task(
     ):
         raise sharing_service.forbidden("当前角色只能查看项目任务")
     previous_assignee = task.assignee_user_id
+    previous_series_id = task.series_id
     before_kind = {
         "completed": task.completed_at is not None,
         "skipped": task.skipped_at is not None,
@@ -1386,6 +1392,9 @@ async def update_task(
         )
 
     await db.commit()
+    await search_events.task_changed(
+        task.id, series_ids={previous_series_id, task.series_id}
+    )
     if task.assignee_user_id is not None and task.assignee_user_id != previous_assignee:
         await _notify_task_assignment(db, actor=auth.user, task=task)
     return TaskOut.from_model(await _reload_task(db, auth.user.id, task.id))
@@ -1444,4 +1453,5 @@ async def delete_task(
             await _ensure_next_occurrence(db, task, now=now)
 
     await db.commit()
+    await search_events.task_changed(task.id, series_ids={task.series_id})
     return Response(status_code=status.HTTP_204_NO_CONTENT)

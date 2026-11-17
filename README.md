@@ -1,6 +1,6 @@
 # anchor-server
 
-Anchor 后端。当前是基础骨架：配置、依赖客户端、健康检查、Alembic。业务模块尚未实现。
+Anchor 后端（FastAPI + PostgreSQL + Redis + Meilisearch + RabbitMQ）。
 
 ## 依赖版本
 
@@ -35,6 +35,19 @@ uv run uvicorn app.main:app \
 - OpenAPI JSON：`http://127.0.0.1:8000/api/openapi.json`
 
 `/api/health/deps` 会把 PostgreSQL、Redis、Meilisearch、RabbitMQ 视为关键依赖，任一失败返回 503；S3 只报告状态，不影响核心接口可用性。
+
+## 搜索与索引 worker
+
+- `GET /api/app/search`：Meilisearch 优先；Meili 不可用或无命中时自动回退数据库 `ILIKE`，响应里的 `source` 标明来源。
+- 索引只保存可检索/可过滤字段和 `visible_user_ids`，展示数据始终回库读取。
+- API 写任务/项目/成员变更后向 RabbitMQ `anchor.jobs` 投递轻量事件；worker 回库读取最新状态再写 Meili，保证最终一致。
+- 独立进程运行（launchd `com.anchor.worker`）：
+
+```bash
+uv run python -m app.worker
+```
+
+- 后台 `GET /api/admin/search/status` 查看 Meili/队列状态，`POST /api/admin/search/reindex` 支持 `queue` / `sync` 两种重建模式。
 
 ## 域名与代理
 

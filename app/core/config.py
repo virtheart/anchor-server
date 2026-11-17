@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     reminder_poll_seconds: int = 20
     reminder_grace_seconds: int = 900
 
+    search_enabled: bool = True
+    search_index_prefix: str = "anchor"
+    search_timeout_seconds: float = 2.0
+
     upload_dir: str = "data/uploads"
     upload_max_bytes: int = 20 * 1024 * 1024
     avatar_max_bytes: int = 5 * 1024 * 1024

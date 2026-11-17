@@ -13,6 +13,7 @@ from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project
+from app.services import search_events
 from app.services import sharing as sharing_service
 from app.services.email import EmailError, send_email
 from app.services.notifications import emit_notification, publish_notifications
@@ -324,6 +325,7 @@ async def remove_member(
     project_id = access.project.id
     await db.delete(member)
     await db.commit()
+    await search_events.project_changed(project_id)
     if user_id != auth.user.id:
         await _notify_activity(
             db,
@@ -557,6 +559,8 @@ async def _respond(
         invitation.status = "declined"
     invitation.responded_at = now
     await db.commit()
+    if accept:
+        await search_events.project_changed(project.id)
 
     owner_id = invitation.invited_by_id
     if owner_id is not None and owner_id != auth.user.id:
