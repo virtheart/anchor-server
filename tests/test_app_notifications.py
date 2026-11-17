@@ -1,0 +1,311 @@
+import secrets
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+from sqlalchemy import delete, func, select
+
+from app.core.app_tokens import create_access_token
+from app.core.db import SessionLocal, engine
+from app.models.app_user import AppUser, AppUserProfile, AppUserSession
+from app.models.habit import Habit
+from app.models.notification import Notification
+from app.services.reminders import process_due_habit_reminders
+
+
+@pytest.fixture(autouse=True)
+async def _dispose_db_engine() -> AsyncIterator[None]:
+    yield
+    await engine.dispose()
+
+
+@dataclass(slots=True)
+class NotifyUser:
+    id: UUID
+    email: str
+    headers: dict[str, str]
+
+
+async def _create_user() -> NotifyUser:
+    async with SessionLocal() as db:
+        email = f"notify-{uuid4().hex}@example.com"
+        user = AppUser(email=email, display_name="通知测试")
+        db.add(user)
+        await db.flush()
+        session = AppUserSession(
+            app_user_id=user.id,
+            refresh_token_hash=secrets.token_hex(32),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+            device_name="pytest",
+        )
+        db.add(session)
+        await db.commit()
+        token, _ = create_access_token(user_id=user.id, session_id=session.id)
+        return NotifyUser(
+            id=user.id,
+            email=email,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+
+@pytest.fixture
+async def make_user() -> AsyncIterator[Callable[[], Awaitable[NotifyUser]]]:
+    created: list[NotifyUser] = []
+
+    async def factory() -> NotifyUser:
+        user = await _create_user()
+        created.append(user)
+        return user
+
+    try:
+        yield factory
+    finally:
+        async with SessionLocal() as db:
+            for user in reversed(created):
+                await db.execute(delete(AppUser).where(AppUser.id == user.id))
+            await db.commit()
+
+
+@pytest.fixture(autouse=True)
+def sent_emails(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    sent: list[dict] = []
+
+    async def fake_send(config, *, to, subject, text_body, html_body=None):  # noqa: ANN001
+        sent.append({"to": list(to), "subject": subject})
+
+    monkeypatch.setattr("app.api.app_sharing.send_email", fake_send)
+    return sent
+
+
+async def _create_project(
+    client: httpx.AsyncClient, headers: dict[str, str], name: str = "通知项目"
+) -> dict:
+    response = await client.post("/api/app/projects", headers=headers, json={"name": name})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def _invite(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    project_id: str,
+    email: str,
+) -> dict:
+    response = await client.post(
+        f"/api/app/projects/{project_id}/invitations",
+        headers=headers,
+        json={"email": email, "role": "editor"},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def _accept(
+    client: httpx.AsyncClient, headers: dict[str, str], invitation_id: str
+) -> None:
+    response = await client.post(
+        f"/api/app/invitations/{invitation_id}/accept", headers=headers
+    )
+    assert response.status_code == 204, response.text
+
+
+async def _notifications(client: httpx.AsyncClient, headers: dict[str, str]) -> list[dict]:
+    response = await client.get("/api/app/notifications", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()["items"]
+
+
+def _kind(items: list[dict], kind: str) -> list[dict]:
+    return [item for item in items if item["kind"] == kind]
+
+
+async def _add_profile(
+    user_id: UUID,
+    *,
+    timezone: str = "Asia/Shanghai",
+    project_activity_enabled: bool = True,
+    habit_reminders_enabled: bool = True,
+) -> None:
+    async with SessionLocal() as db:
+        db.add(
+            AppUserProfile(
+                app_user_id=user_id,
+                age=30,
+                gender="undisclosed",
+                focus_areas=[],
+                work_start=time(9, 0),
+                work_end=time(18, 0),
+                energy_peak="morning",
+                timezone=timezone,
+                notifications_opt_in=True,
+                project_activity_enabled=project_activity_enabled,
+                habit_reminders_enabled=habit_reminders_enabled,
+                onboarding_completed_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+
+async def _add_habit(user_id: UUID, name: str, reminder_time: time) -> UUID:
+    async with SessionLocal() as db:
+        habit = Habit(
+            app_user_id=user_id,
+            name=name,
+            icon="water",
+            section="morning",
+            cadence="every_day",
+            goal=0,
+            unit="none",
+            reminder_time=reminder_time,
+        )
+        db.add(habit)
+        await db.commit()
+        return habit.id
+
+
+async def test_sharing_events_notify_both_sides(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    owner = await make_user()
+    invitee = await make_user()
+    project = await _create_project(client, owner.headers)
+    invitation = await _invite(client, owner.headers, project["id"], invitee.email)
+
+    invitee_items = _kind(await _notifications(client, invitee.headers), "project_invitation")
+    assert len(invitee_items) == 1
+    assert invitee_items[0]["data"]["project_id"] == project["id"]
+    assert invitee_items[0]["data"]["invitation_id"] == invitation["id"]
+
+    await _accept(client, invitee.headers, invitation["id"])
+    owner_items = _kind(await _notifications(client, owner.headers), "invitation_accepted")
+    assert len(owner_items) == 1
+    assert owner_items[0]["data"]["project_id"] == project["id"]
+
+    response = await client.delete(
+        f"/api/app/projects/{project['id']}/members/{invitee.id}",
+        headers=owner.headers,
+    )
+    assert response.status_code == 204, response.text
+    removed = _kind(await _notifications(client, invitee.headers), "member_removed")
+    assert len(removed) == 1
+    assert removed[0]["data"]["project_id"] == project["id"]
+
+
+async def test_task_assignment_notification_respects_preference(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    owner = await make_user()
+    invitee = await make_user()
+    project = await _create_project(client, owner.headers)
+    invitation = await _invite(client, owner.headers, project["id"], invitee.email)
+    await _accept(client, invitee.headers, invitation["id"])
+
+    response = await client.post(
+        "/api/app/tasks",
+        headers=owner.headers,
+        json={
+            "title": "整理项目资料",
+            "project_id": project["id"],
+            "assignee_user_id": str(invitee.id),
+        },
+    )
+    assert response.status_code == 201, response.text
+    task_id = response.json()["id"]
+
+    assigned = _kind(await _notifications(client, invitee.headers), "task_assigned")
+    assert len(assigned) == 1
+    assert assigned[0]["task_id"] == task_id
+    assert assigned[0]["data"]["project_id"] == project["id"]
+
+    await _add_profile(invitee.id, project_activity_enabled=False)
+    response = await client.post(
+        "/api/app/tasks",
+        headers=owner.headers,
+        json={
+            "title": "不应通知的任务",
+            "project_id": project["id"],
+            "assignee_user_id": str(invitee.id),
+        },
+    )
+    assert response.status_code == 201, response.text
+    assigned = _kind(await _notifications(client, invitee.headers), "task_assigned")
+    assert len(assigned) == 1
+
+
+async def test_habit_reminder_scheduler_creates_and_dedupes(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    await _add_profile(user.id)
+    zone = ZoneInfo("Asia/Shanghai")
+    now = datetime.now(UTC)
+    reminder = (now.astimezone(zone) - timedelta(minutes=5)).time().replace(
+        second=0, microsecond=0
+    )
+    habit_id = await _add_habit(user.id, "喝水", reminder)
+
+    async def own_notifications() -> list[Notification]:
+        async with SessionLocal() as db:
+            return list(
+                (
+                    await db.scalars(
+                        select(Notification).where(Notification.app_user_id == user.id)
+                    )
+                ).all()
+            )
+
+    await process_due_habit_reminders(now=now)
+    items = await own_notifications()
+    assert len(items) == 1
+    assert items[0].kind == "habit_reminder"
+    assert items[0].data["habit_id"] == str(habit_id)
+
+    await process_due_habit_reminders(now=now)
+    assert len(await own_notifications()) == 1
+
+    disabled_habit = await _add_habit(user.id, "拉伸", reminder)
+    async with SessionLocal() as db:
+        profile = await db.get(AppUserProfile, user.id)
+        assert profile is not None
+        profile.habit_reminders_enabled = False
+        await db.commit()
+    await process_due_habit_reminders(now=now)
+    async with SessionLocal() as db:
+        count = await db.scalar(
+            select(func.count(Notification.id)).where(
+                Notification.app_user_id == user.id,
+                Notification.data["habit_id"].astext == str(disabled_habit),
+            )
+        )
+    assert count == 0
+
+
+async def test_notification_preferences_update(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    await _add_profile(user.id)
+
+    response = await client.patch(
+        "/api/app/profile/notifications",
+        headers=user.headers,
+        json={"habit_reminders_enabled": False, "project_activity_enabled": False},
+    )
+    assert response.status_code == 200, response.text
+    profile = response.json()["profile"]
+    assert profile["habit_reminders_enabled"] is False
+    assert profile["project_activity_enabled"] is False
+    assert profile["task_reminders_enabled"] is True
+
+    empty = await client.patch(
+        "/api/app/profile/notifications", headers=user.headers, json={}
+    )
+    assert empty.status_code == 422

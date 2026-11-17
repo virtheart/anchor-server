@@ -1,0 +1,836 @@
+import secrets
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from sqlalchemy import delete
+
+from app.core.app_tokens import create_access_token
+from app.core.db import SessionLocal, engine
+from app.models.app_user import AppUser, AppUserSession
+
+
+@pytest.fixture(autouse=True)
+async def _dispose_db_engine() -> AsyncIterator[None]:
+    """Each pytest test gets a fresh event loop; do not reuse asyncpg sockets."""
+    yield
+    await engine.dispose()
+
+
+@dataclass(slots=True)
+class TaskTestUser:
+    id: UUID
+    headers: dict[str, str]
+
+
+async def _create_user() -> TaskTestUser:
+    async with SessionLocal() as db:
+        user = AppUser(
+            email=f"task-test-{uuid4().hex}@example.com",
+            display_name="Task Tester",
+        )
+        db.add(user)
+        await db.flush()
+        session = AppUserSession(
+            app_user_id=user.id,
+            refresh_token_hash=secrets.token_hex(32),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+            device_name="pytest",
+        )
+        db.add(session)
+        await db.commit()
+        token, _ = create_access_token(user_id=user.id, session_id=session.id)
+        return TaskTestUser(
+            id=user.id,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+
+async def _delete_user(user: TaskTestUser) -> None:
+    async with SessionLocal() as db:
+        await db.execute(delete(AppUser).where(AppUser.id == user.id))
+        await db.commit()
+
+
+@pytest.fixture
+async def user() -> AsyncIterator[TaskTestUser]:
+    created = await _create_user()
+    try:
+        yield created
+    finally:
+        await _delete_user(created)
+
+
+@pytest.fixture
+async def other_user() -> AsyncIterator[TaskTestUser]:
+    created = await _create_user()
+    try:
+        yield created
+    finally:
+        await _delete_user(created)
+
+
+async def _create_project(client: httpx.AsyncClient, headers: dict[str, str]) -> dict:
+    response = await client.post(
+        "/api/app/projects",
+        headers=headers,
+        json={"name": "Q4 Launch", "color": "blue", "icon": "rocket", "default_view": "board"},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def _create_task(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    **overrides: object,
+) -> dict:
+    payload: dict[str, object] = {
+        "title": "Draft Q4 launch brief",
+        "scheduled_on": date.today().isoformat(),
+        "scheduled_time": "09:30",
+        "duration_minutes": 60,
+        "priority": 1,
+        "today_group": "top3",
+        "labels": ["deep-work", "writing"],
+    }
+    payload.update(overrides)
+    response = await client.post("/api/app/tasks", headers=headers, json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def test_project_and_task_crud(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    project = await _create_project(client, user.headers)
+    assert project["task_count"] == 0
+    assert project["done_count"] == 0
+    assert project["member_count"] == 1
+    assert [section["name"] for section in project["sections"]] == [
+        "Brief",
+        "Assets",
+        "Comms",
+        "Web",
+        "Design",
+    ]
+
+    task = await _create_task(client, user.headers, project_id=project["id"])
+    assert task["project_name"] == "Q4 Launch"
+    assert task["project_color"] == "blue"
+    assert task["section_name"] == "Brief"
+    assert task["triaged"] is False
+    assert task["scheduled_time"] == "09:30"
+    assert task["subtask_total"] == 0
+
+    listed = await client.get("/api/app/tasks", headers=user.headers)
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [task["id"]]
+
+    filters = await client.get(
+        "/api/app/tasks",
+        headers=user.headers,
+        params={
+            "project_id": project["id"],
+            "completed": "false",
+            "scheduled_on": date.today().isoformat(),
+            "untriaged": "true",
+        },
+    )
+    assert filters.status_code == 200
+    assert len(filters.json()) == 1
+
+    updated = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"triaged": True, "done": True, "is_highlighted": True},
+    )
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["triaged"] is True
+    assert body["done"] is True
+    assert body["completed_at"] is not None
+    assert body["is_highlighted"] is True
+
+    reopened = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"done": False},
+    )
+    assert reopened.status_code == 200
+    assert reopened.json()["completed_at"] is None
+
+    scheduled = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"scheduled_on": None},
+    )
+    assert scheduled.status_code == 200
+    assert scheduled.json()["scheduled_on"] is None
+    assert scheduled.json()["scheduled_time"] is None
+
+    stats = await client.get("/api/app/projects", headers=user.headers)
+    assert stats.status_code == 200
+    assert stats.json()["items"][0]["task_count"] == 1
+    assert stats.json()["items"][0]["done_count"] == 0
+
+    deleted = await client.delete(f"/api/app/tasks/{task['id']}", headers=user.headers)
+    assert deleted.status_code == 204
+    assert (await client.get("/api/app/tasks", headers=user.headers)).json() == []
+    missing = await client.get(f"/api/app/tasks/{task['id']}", headers=user.headers)
+    assert missing.status_code == 404
+
+
+async def test_subtasks_are_replaced_atomically(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    task = await _create_task(client, user.headers)
+
+    first = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={
+            "subtasks": [
+                {"title": "Collect inputs"},
+                {"title": "Write outline", "done": True},
+            ]
+        },
+    )
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["subtask_total"] == 2
+    assert body["subtask_done"] == 1
+    first_id = body["subtasks"][0]["id"]
+    second_id = body["subtasks"][1]["id"]
+
+    replaced = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={
+            "subtasks": [
+                {"id": first_id, "title": "Collect inputs", "done": True},
+                {"title": "Share with reviewer", "done": True},
+            ]
+        },
+    )
+    assert replaced.status_code == 200, replaced.text
+    body = replaced.json()
+    assert body["subtask_total"] == 2
+    assert body["subtask_done"] == 2
+    assert {item["id"] for item in body["subtasks"]} != {first_id, second_id}
+    assert first_id in {item["id"] for item in body["subtasks"]}
+
+    cleared = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"subtasks": []},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["subtask_total"] == 0
+
+    foreign = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"subtasks": [{"id": str(uuid4()), "title": "Unknown"}]},
+    )
+    assert foreign.status_code == 422
+
+
+async def test_task_validation(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    time_without_date = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "No date", "scheduled_time": "09:00"},
+    )
+    assert time_without_date.status_code == 422
+
+    bad_repeat = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "Custom repeat", "repeat_kind": "custom"},
+    )
+    assert bad_repeat.status_code == 422
+
+    bad_weekday = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "Bad weekday", "repeat_kind": "custom", "repeat_weekdays": [0]},
+    )
+    assert bad_weekday.status_code == 422
+
+    duplicate_labels = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "Labels", "labels": ["home", "home"]},
+    )
+    assert duplicate_labels.status_code == 422
+
+    too_long_title = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "x" * 501},
+    )
+    assert too_long_title.status_code == 422
+
+    repeat = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "Weekdays",
+            "scheduled_on": date.today().isoformat(),
+            "repeat_kind": "custom",
+            "repeat_weekdays": [5, 1, 3],
+            "repeat_end": "after_count",
+            "repeat_count": 6,
+        },
+    )
+    assert repeat.status_code == 201, repeat.text
+    assert repeat.json()["repeat_weekdays"] == [1, 3, 5]
+    assert repeat.json()["repeat_count"] == 6
+    assert repeat.json()["repeat_end_on"] is None
+
+
+async def test_ownership_isolation(
+    client: httpx.AsyncClient, user: TaskTestUser, other_user: TaskTestUser
+) -> None:
+    project = await _create_project(client, other_user.headers)
+    task = await _create_task(client, other_user.headers, project_id=project["id"])
+
+    assert (await client.get("/api/app/tasks", headers=user.headers)).json() == []
+    assert (await client.get("/api/app/projects", headers=user.headers)).json()["items"] == []
+    assert (
+        await client.get(f"/api/app/tasks/{task['id']}", headers=user.headers)
+    ).status_code == 404
+    assert (
+        await client.patch(
+            f"/api/app/tasks/{task['id']}",
+            headers=user.headers,
+            json={"title": "hijack"},
+        )
+    ).status_code == 404
+    assert (
+        await client.delete(f"/api/app/tasks/{task['id']}", headers=user.headers)
+    ).status_code == 404
+    assert (
+        await client.delete(f"/api/app/projects/{project['id']}", headers=user.headers)
+    ).status_code == 404
+
+    foreign_project = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "Wrong owner", "project_id": project["id"]},
+    )
+    assert foreign_project.status_code == 404
+
+
+async def test_project_delete_soft_deletes_its_tasks(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    project = await _create_project(client, user.headers)
+    await _create_task(client, user.headers, project_id=project["id"])
+    await _create_task(
+        client,
+        user.headers,
+        project_id=project["id"],
+        title="Second task",
+    )
+
+    counts = await client.get("/api/app/projects", headers=user.headers)
+    assert counts.json()["items"][0]["task_count"] == 2
+
+    deleted = await client.delete(
+        f"/api/app/projects/{project['id']}", headers=user.headers
+    )
+    assert deleted.status_code == 204
+    assert (await client.get("/api/app/projects", headers=user.headers)).json()[
+        "items"
+    ] == []
+    assert (await client.get("/api/app/tasks", headers=user.headers)).json() == []
+
+
+async def test_create_is_idempotent_by_client_request_id(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    first = await _create_task(client, user.headers, client_request_id="capture-1")
+    second = await _create_task(client, user.headers, client_request_id="capture-1")
+    assert first["id"] == second["id"]
+
+    tasks = (await client.get("/api/app/tasks", headers=user.headers)).json()
+    assert len(tasks) == 1
+
+
+async def _list_tasks(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    **params: object,
+) -> list[dict]:
+    response = await client.get("/api/app/tasks", headers=headers, params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def test_list_tasks_by_scheduled_date_range(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    first = await _create_task(
+        client,
+        user.headers,
+        title="Before range",
+        scheduled_on="2026-03-01",
+    )
+    second = await _create_task(
+        client,
+        user.headers,
+        title="Range start",
+        scheduled_on="2026-03-02",
+    )
+    third = await _create_task(
+        client,
+        user.headers,
+        title="Range end",
+        scheduled_on="2026-03-04",
+    )
+    fourth = await _create_task(
+        client,
+        user.headers,
+        title="After range",
+        scheduled_on="2026-03-05",
+    )
+    unscheduled = await _create_task(
+        client,
+        user.headers,
+        title="No date",
+        scheduled_on=None,
+        scheduled_time=None,
+    )
+    assert unscheduled["scheduled_on"] is None
+
+    tasks = await _list_tasks(
+        client,
+        user.headers,
+        scheduled_from="2026-03-02",
+        scheduled_to="2026-03-04",
+    )
+    assert {item["id"] for item in tasks} == {second["id"], third["id"]}
+    assert first["id"] not in {item["id"] for item in tasks}
+    assert fourth["id"] not in {item["id"] for item in tasks}
+
+    from_only = await _list_tasks(
+        client, user.headers, scheduled_from="2026-03-04"
+    )
+    assert {item["id"] for item in from_only} == {third["id"], fourth["id"]}
+
+    to_only = await _list_tasks(client, user.headers, scheduled_to="2026-03-02")
+    assert {item["id"] for item in to_only} == {first["id"], second["id"]}
+
+
+async def test_list_tasks_range_combines_completed_and_skipped_filters(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    open_task = await _create_task(
+        client,
+        user.headers,
+        title="Open in range",
+        scheduled_on="2026-04-06",
+    )
+    done_task = await _create_task(
+        client,
+        user.headers,
+        title="Done in range",
+        scheduled_on="2026-04-07",
+    )
+    skipped_task = await _create_task(
+        client,
+        user.headers,
+        title="Skipped in range",
+        scheduled_on="2026-04-08",
+        repeat_kind="daily",
+    )
+    await client.patch(
+        f"/api/app/tasks/{done_task['id']}",
+        headers=user.headers,
+        json={"done": True},
+    )
+    await client.patch(
+        f"/api/app/tasks/{skipped_task['id']}",
+        headers=user.headers,
+        json={"skipped": True},
+    )
+
+    open_tasks = await _list_tasks(
+        client,
+        user.headers,
+        scheduled_from="2026-04-06",
+        scheduled_to="2026-04-08",
+        completed="false",
+    )
+    assert {item["id"] for item in open_tasks} == {open_task["id"]}
+
+    done_tasks = await _list_tasks(
+        client,
+        user.headers,
+        scheduled_from="2026-04-06",
+        scheduled_to="2026-04-08",
+        completed="true",
+    )
+    assert {item["id"] for item in done_tasks} == {done_task["id"]}
+
+    all_tasks = await _list_tasks(
+        client,
+        user.headers,
+        scheduled_from="2026-04-06",
+        scheduled_to="2026-04-08",
+        include_skipped="true",
+    )
+    ids = {item["id"] for item in all_tasks}
+    assert ids == {open_task["id"], done_task["id"], skipped_task["id"]}
+
+
+async def test_list_tasks_range_respects_limit(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    for day in range(10, 15):
+        await _create_task(
+            client,
+            user.headers,
+            title=f"Task {day}",
+            scheduled_on=f"2026-05-{day}",
+        )
+
+    tasks = await _list_tasks(
+        client,
+        user.headers,
+        scheduled_from="2026-05-10",
+        scheduled_to="2026-05-14",
+        limit=2,
+    )
+    assert len(tasks) == 2
+
+    invalid = await client.get(
+        "/api/app/tasks",
+        headers=user.headers,
+        params={"scheduled_from": "2026-05-10", "limit": 0},
+    )
+    assert invalid.status_code == 422
+
+
+async def test_recurring_daily_generates_next_until_count(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    start = date(2026, 1, 5)
+    first = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=start.isoformat(),
+        repeat_kind="daily",
+        repeat_end="after_count",
+        repeat_count=3,
+    )
+    assert first["series_id"] is not None
+    assert first["occurrence_index"] == 1
+    assert first["occurrence_on"] == start.isoformat()
+    assert first["skipped"] is False
+
+    done = await client.patch(
+        f"/api/app/tasks/{first['id']}", headers=user.headers, json={"done": True}
+    )
+    assert done.status_code == 200, done.text
+    tasks = await _list_tasks(client, user.headers)
+    assert len(tasks) == 2
+    second = next(item for item in tasks if item["occurrence_index"] == 2)
+    assert second["series_id"] == first["series_id"]
+    assert second["scheduled_on"] == (start + timedelta(days=1)).isoformat()
+    assert second["done"] is False
+
+    # 重复提交完成不会重复生成下一条。
+    await client.patch(
+        f"/api/app/tasks/{first['id']}", headers=user.headers, json={"done": True}
+    )
+    assert len(await _list_tasks(client, user.headers)) == 2
+
+    await client.patch(
+        f"/api/app/tasks/{second['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    assert len(tasks) == 3
+    third = next(item for item in tasks if item["occurrence_index"] == 3)
+    assert third["scheduled_on"] == (start + timedelta(days=2)).isoformat()
+
+    await client.patch(
+        f"/api/app/tasks/{third['id']}", headers=user.headers, json={"done": True}
+    )
+    assert len(await _list_tasks(client, user.headers)) == 3
+
+
+async def test_recurring_skip_closes_occurrence_and_generates_next(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    start = date(2026, 2, 2)
+    first = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=start.isoformat(),
+        repeat_kind="daily",
+    )
+
+    skipped = await client.patch(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        json={"skipped": True},
+    )
+    assert skipped.status_code == 200, skipped.text
+    body = skipped.json()
+    assert body["skipped"] is True
+    assert body["done"] is False
+    assert body["completed_at"] is None
+
+    current = await client.get(f"/api/app/tasks/{first['id']}", headers=user.headers)
+    assert current.status_code == 200
+    assert current.json()["skipped"] is True
+
+    # 默认列表不显示 skipped，只保留下一次 occurrence。
+    tasks = await _list_tasks(client, user.headers)
+    assert len(tasks) == 1
+    assert tasks[0]["occurrence_index"] == 2
+    assert tasks[0]["scheduled_on"] == (start + timedelta(days=1)).isoformat()
+
+
+async def test_recurrence_rules_and_end_conditions(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    friday = date(2026, 1, 9)
+    custom = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=friday.isoformat(),
+        repeat_kind="custom",
+        repeat_weekdays=[1],
+    )
+    await client.patch(
+        f"/api/app/tasks/{custom['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    assert tasks[1]["scheduled_on"] == date(2026, 1, 12).isoformat()
+
+    weekdays = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=friday.isoformat(),
+        repeat_kind="weekdays",
+    )
+    await client.patch(
+        f"/api/app/tasks/{weekdays['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    next_weekday = next(
+        item
+        for item in tasks
+        if item["series_id"] == weekdays["series_id"] and item["occurrence_index"] == 2
+    )
+    assert next_weekday["scheduled_on"] == date(2026, 1, 12).isoformat()
+
+    weekly = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=friday.isoformat(),
+        repeat_kind="weekly",
+    )
+    await client.patch(
+        f"/api/app/tasks/{weekly['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    next_week = next(
+        item
+        for item in tasks
+        if item["series_id"] == weekly["series_id"] and item["occurrence_index"] == 2
+    )
+    assert next_week["scheduled_on"] == date(2026, 1, 16).isoformat()
+
+    monthly = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=date(2026, 1, 31).isoformat(),
+        repeat_kind="monthly",
+    )
+    await client.patch(
+        f"/api/app/tasks/{monthly['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    next_month = next(
+        item
+        for item in tasks
+        if item["series_id"] == monthly["series_id"] and item["occurrence_index"] == 2
+    )
+    assert next_month["scheduled_on"] == date(2026, 3, 31).isoformat()
+
+    ends_today = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=date(2026, 1, 1).isoformat(),
+        repeat_kind="daily",
+        repeat_end="on_date",
+        repeat_end_on="2026-01-01",
+    )
+    await client.patch(
+        f"/api/app/tasks/{ends_today['id']}", headers=user.headers, json={"done": True}
+    )
+    assert not any(
+        item["series_id"] == ends_today["series_id"]
+        and item["occurrence_index"] == 2
+        for item in await _list_tasks(client, user.headers)
+    )
+
+    no_date = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "No start", "repeat_kind": "daily"},
+    )
+    assert no_date.status_code == 422
+
+    invalid_end = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "Bad end",
+            "scheduled_on": "2026-02-02",
+            "repeat_kind": "daily",
+            "repeat_end": "on_date",
+            "repeat_end_on": "2026-02-01",
+        },
+    )
+    assert invalid_end.status_code == 422
+
+
+async def test_editing_occurrence_scope_and_stopping_series(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    start = date(2026, 3, 2)
+    first = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=start.isoformat(),
+        repeat_kind="daily",
+    )
+    await client.patch(
+        f"/api/app/tasks/{first['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    second = next(item for item in tasks if item["occurrence_index"] == 2)
+
+    renamed = await client.patch(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        json={"title": "Renamed series", "scope": "future"},
+    )
+    assert renamed.status_code == 200, renamed.text
+    tasks = await _list_tasks(client, user.headers)
+    pending = next(item for item in tasks if item["occurrence_index"] == 2)
+    assert pending["title"] == "Renamed series"
+    assert pending["id"] != second["id"]
+
+    only_first = await client.patch(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        json={"title": "Only this one", "scope": "this"},
+    )
+    assert only_first.status_code == 200
+    tasks = await _list_tasks(client, user.headers)
+    assert next(item for item in tasks if item["occurrence_index"] == 2)["title"] == (
+        "Renamed series"
+    )
+
+    # 改重复规则会重锚到当前 occurrence，并从新日期起算下一次。
+    moved = await client.patch(
+        f"/api/app/tasks/{pending['id']}",
+        headers=user.headers,
+        json={"repeat_kind": "weekly", "repeat_end": "never"},
+    )
+    assert moved.status_code == 200, moved.text
+    await client.patch(
+        f"/api/app/tasks/{pending['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    third = next(item for item in tasks if item["occurrence_index"] == 3)
+    assert third["scheduled_on"] == (start + timedelta(days=8)).isoformat()
+
+    stopped = await client.patch(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        json={"repeat_kind": "never"},
+    )
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["series_id"] is None
+    remaining = await _list_tasks(client, user.headers)
+    # 停止系列会删掉还没完成的第三次；已完成的第二次保留历史。
+    assert [item["occurrence_index"] for item in remaining if item["series_id"] is not None] == [
+        second["occurrence_index"]
+    ]
+    assert stopped.json()["repeat_kind"] == "never"
+
+
+async def test_ordinary_task_can_be_turned_into_recurring_series(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    start = date(2026, 4, 6)
+    task = await _create_task(client, user.headers, scheduled_on=start.isoformat())
+    assert task["series_id"] is None
+
+    recurring = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"repeat_kind": "daily"},
+    )
+    assert recurring.status_code == 200, recurring.text
+    body = recurring.json()
+    assert body["series_id"] is not None
+    assert body["occurrence_index"] == 1
+    assert body["occurrence_on"] == start.isoformat()
+
+    await client.patch(
+        f"/api/app/tasks/{task['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    assert next(item for item in tasks if item["occurrence_index"] == 2)[
+        "scheduled_on"
+    ] == (start + timedelta(days=1)).isoformat()
+
+
+async def test_deleting_recurring_occurrence_or_future(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    start = date(2026, 5, 4)
+    first = await _create_task(
+        client,
+        user.headers,
+        scheduled_on=start.isoformat(),
+        repeat_kind="daily",
+    )
+    deleted = await client.delete(f"/api/app/tasks/{first['id']}", headers=user.headers)
+    assert deleted.status_code == 204
+    tasks = await _list_tasks(client, user.headers)
+    assert len(tasks) == 1
+    assert tasks[0]["occurrence_index"] == 2
+
+    await client.patch(
+        f"/api/app/tasks/{tasks[0]['id']}", headers=user.headers, json={"done": True}
+    )
+    tasks = await _list_tasks(client, user.headers)
+    assert len(tasks) == 2
+
+    stopped = await client.delete(
+        f"/api/app/tasks/{tasks[0]['id']}",
+        headers=user.headers,
+        params={"scope": "future"},
+    )
+    assert stopped.status_code == 204
+    assert await _list_tasks(client, user.headers) == []
+
+
+async def test_requires_authentication(client: httpx.AsyncClient) -> None:
+    assert (await client.get("/api/app/tasks")).status_code == 401
+    assert (await client.get("/api/app/projects")).status_code == 401

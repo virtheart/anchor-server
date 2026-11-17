@@ -1,0 +1,264 @@
+from datetime import UTC, datetime, time
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.app_dependencies import AppAuth, get_current_app_auth
+from app.api.app_schemas import AppUserOut
+from app.core.db import get_session
+from app.models.app_user import AppUser, AppUserProfile
+from app.services.reminders import recompute_user_reminders, resolve_timezone
+
+router = APIRouter(prefix="/app", tags=["app-profile"])
+
+Gender = Literal["male", "female", "other", "undisclosed"]
+EnergyPeak = Literal["morning", "afternoon", "evening"]
+FocusArea = Literal[
+    "work",
+    "side_project",
+    "home",
+    "health",
+    "study",
+    "family",
+    "money",
+    "creative",
+]
+
+
+class OnboardingRequest(BaseModel):
+    version: Literal[1] = 1
+    nickname: str = Field(min_length=2, max_length=24)
+    age: int = Field(ge=14, le=100)
+    gender: Gender
+    focus_areas: list[FocusArea] = Field(min_length=1, max_length=8)
+    work_start: time
+    work_end: time
+    energy_peak: EnergyPeak
+    timezone: str = Field(min_length=1, max_length=64)
+    notifications_opt_in: bool
+
+    @field_validator("nickname", mode="before")
+    @classmethod
+    def strip_nickname(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("focus_areas")
+    @classmethod
+    def unique_focus_areas(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("关注领域不能重复")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value: str) -> str:
+        return resolve_timezone(value)
+
+    @model_validator(mode="after")
+    def check_work_hours(self) -> "OnboardingRequest":
+        if self.work_end <= self.work_start:
+            raise ValueError("下班时间需晚于上班时间")
+        return self
+
+
+class AppProfileOut(BaseModel):
+    age: int
+    gender: str
+    focus_areas: list[str]
+    work_start: str
+    work_end: str
+    energy_peak: str
+    timezone: str
+    notifications_opt_in: bool
+    task_reminders_enabled: bool
+    habit_reminders_enabled: bool
+    project_activity_enabled: bool
+    onboarding_version: int
+    onboarding_completed_at: datetime | None
+
+    @classmethod
+    def from_model(cls, profile: AppUserProfile) -> "AppProfileOut":
+        return cls(
+            age=profile.age,
+            gender=profile.gender,
+            focus_areas=list(profile.focus_areas),
+            work_start=profile.work_start.strftime("%H:%M"),
+            work_end=profile.work_end.strftime("%H:%M"),
+            energy_peak=profile.energy_peak,
+            timezone=profile.timezone,
+            notifications_opt_in=profile.notifications_opt_in,
+            task_reminders_enabled=profile.task_reminders_enabled,
+            habit_reminders_enabled=profile.habit_reminders_enabled,
+            project_activity_enabled=profile.project_activity_enabled,
+            onboarding_version=profile.onboarding_version,
+            onboarding_completed_at=profile.onboarding_completed_at,
+        )
+
+
+class AppMeOut(BaseModel):
+    user: AppUserOut
+    has_password: bool
+    profile: AppProfileOut | None
+    onboarding_completed: bool
+    onboarding_version: int
+
+
+async def load_me(db: AsyncSession, user: AppUser) -> AppMeOut:
+    profile = await db.get(AppUserProfile, user.id)
+    return AppMeOut(
+        user=AppUserOut.model_validate(user),
+        has_password=bool(user.password_hash),
+        profile=AppProfileOut.from_model(profile) if profile else None,
+        onboarding_completed=bool(profile and profile.onboarding_completed_at),
+        onboarding_version=profile.onboarding_version if profile else 1,
+    )
+
+
+@router.put("/onboarding", response_model=AppMeOut)
+async def submit_onboarding(
+    payload: OnboardingRequest,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> AppMeOut:
+    profile = await db.get(AppUserProfile, auth.user.id)
+    previous_timezone = profile.timezone if profile is not None else None
+    if profile is None:
+        profile = AppUserProfile(
+            app_user_id=auth.user.id,
+            age=payload.age,
+            gender=payload.gender,
+            focus_areas=list(payload.focus_areas),
+            work_start=payload.work_start,
+            work_end=payload.work_end,
+            energy_peak=payload.energy_peak,
+            timezone=payload.timezone,
+            notifications_opt_in=payload.notifications_opt_in,
+            onboarding_version=payload.version,
+            onboarding_completed_at=datetime.now(UTC),
+        )
+        db.add(profile)
+    else:
+        profile.age = payload.age
+        profile.gender = payload.gender
+        profile.focus_areas = list(payload.focus_areas)
+        profile.work_start = payload.work_start
+        profile.work_end = payload.work_end
+        profile.energy_peak = payload.energy_peak
+        profile.timezone = payload.timezone
+        profile.notifications_opt_in = payload.notifications_opt_in
+        profile.onboarding_version = payload.version
+        if profile.onboarding_completed_at is None:
+            profile.onboarding_completed_at = datetime.now(UTC)
+
+    if previous_timezone != payload.timezone:
+        await recompute_user_reminders(db, auth.user.id, timezone=payload.timezone)
+
+    auth.user.display_name = payload.nickname
+    await db.commit()
+    return await load_me(db, auth.user)
+
+
+class ProfileUpdate(BaseModel):
+    age: int | None = Field(default=None, ge=14, le=100)
+    gender: Gender | None = None
+    focus_areas: list[FocusArea] | None = Field(default=None, min_length=1, max_length=8)
+    work_start: time | None = None
+    work_end: time | None = None
+    energy_peak: EnergyPeak | None = None
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("focus_areas")
+    @classmethod
+    def unique_focus_areas(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("关注领域不能重复")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value: str | None) -> str | None:
+        return resolve_timezone(value) if value is not None else value
+
+    @model_validator(mode="after")
+    def require_one_field(self) -> "ProfileUpdate":
+        if self.model_fields_set == set():
+            raise ValueError("至少需要修改一项资料")
+        return self
+
+
+@router.patch("/profile", response_model=AppMeOut)
+async def update_profile(
+    payload: ProfileUpdate,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> AppMeOut:
+    profile = await db.get(AppUserProfile, auth.user.id)
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再修改资料"
+        )
+
+    work_start = (
+        payload.work_start if payload.work_start is not None else profile.work_start
+    )
+    work_end = payload.work_end if payload.work_end is not None else profile.work_end
+    if work_end <= work_start:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="下班时间需晚于上班时间",
+        )
+
+    previous_timezone = profile.timezone
+    if payload.age is not None:
+        profile.age = payload.age
+    if payload.gender is not None:
+        profile.gender = payload.gender
+    if payload.focus_areas is not None:
+        profile.focus_areas = list(payload.focus_areas)
+    profile.work_start = work_start
+    profile.work_end = work_end
+    if payload.energy_peak is not None:
+        profile.energy_peak = payload.energy_peak
+    if payload.timezone is not None:
+        profile.timezone = payload.timezone
+
+    if profile.timezone != previous_timezone:
+        await recompute_user_reminders(db, auth.user.id, timezone=profile.timezone)
+
+    await db.commit()
+    return await load_me(db, auth.user)
+
+
+class NotificationSettingsUpdate(BaseModel):
+    task_reminders_enabled: bool | None = None
+    habit_reminders_enabled: bool | None = None
+    project_activity_enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def require_one_field(self) -> "NotificationSettingsUpdate":
+        if self.model_fields_set == set():
+            raise ValueError("至少需要设置一项通知偏好")
+        return self
+
+
+@router.patch("/profile/notifications", response_model=AppMeOut)
+async def update_notification_settings(
+    payload: NotificationSettingsUpdate,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> AppMeOut:
+    profile = await db.get(AppUserProfile, auth.user.id)
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再设置提醒"
+        )
+    if payload.task_reminders_enabled is not None:
+        profile.task_reminders_enabled = payload.task_reminders_enabled
+    if payload.habit_reminders_enabled is not None:
+        profile.habit_reminders_enabled = payload.habit_reminders_enabled
+    if payload.project_activity_enabled is not None:
+        profile.project_activity_enabled = payload.project_activity_enabled
+    await db.commit()
+    return await load_me(db, auth.user)

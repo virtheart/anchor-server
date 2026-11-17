@@ -1,0 +1,33 @@
+from fastapi import APIRouter
+
+from app.api import (
+    admin,
+    app_account,
+    app_auth,
+    app_focus,
+    app_habits,
+    app_insights,
+    app_notifications,
+    app_oauth,
+    app_password,
+    app_profile,
+    app_sharing,
+    app_tasks,
+    health,
+)
+from app.core.config import settings
+
+api_router = APIRouter(prefix=settings.api_prefix)
+api_router.include_router(health.router)
+api_router.include_router(app_auth.router)
+api_router.include_router(app_oauth.router)
+api_router.include_router(app_password.router)
+api_router.include_router(app_account.router)
+api_router.include_router(app_profile.router)
+api_router.include_router(app_tasks.router)
+api_router.include_router(app_sharing.router)
+api_router.include_router(app_notifications.router)
+api_router.include_router(app_insights.router)
+api_router.include_router(app_habits.router)
+api_router.include_router(app_focus.router)
+api_router.include_router(admin.router)

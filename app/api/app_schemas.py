@@ -1,0 +1,28 @@
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict
+
+
+class AppUserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    phone: str | None
+    email: str | None
+    display_name: str
+    avatar_url: str | None
+    status: str
+    last_login_at: datetime | None
+    created_at: datetime
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+    refresh_token: str
+    refresh_expires_in: int
+    user: AppUserOut
+    is_new_user: bool = False
