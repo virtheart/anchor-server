@@ -46,6 +46,7 @@ class Settings(BaseSettings):
 
     upload_dir: str = "data/uploads"
     upload_max_bytes: int = 20 * 1024 * 1024
+    avatar_max_bytes: int = 5 * 1024 * 1024
 
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_base_url: str = "https://api.deepseek.com"

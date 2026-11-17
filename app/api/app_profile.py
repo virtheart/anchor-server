@@ -1,7 +1,9 @@
 from datetime import UTC, datetime, time
 from typing import Annotated, Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,6 +11,7 @@ from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.api.app_schemas import AppUserOut
 from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
+from app.services.avatars import avatar_path, avatar_url_for, save_avatar
 from app.services.reminders import recompute_user_reminders, resolve_timezone
 
 router = APIRouter(prefix="/app", tags=["app-profile"])
@@ -196,13 +199,9 @@ async def update_profile(
 ) -> AppMeOut:
     profile = await db.get(AppUserProfile, auth.user.id)
     if profile is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再修改资料"
-        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再修改资料")
 
-    work_start = (
-        payload.work_start if payload.work_start is not None else profile.work_start
-    )
+    work_start = payload.work_start if payload.work_start is not None else profile.work_start
     work_end = payload.work_end if payload.work_end is not None else profile.work_end
     if work_end <= work_start:
         raise HTTPException(
@@ -251,9 +250,7 @@ async def update_notification_settings(
 ) -> AppMeOut:
     profile = await db.get(AppUserProfile, auth.user.id)
     if profile is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再设置提醒"
-        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再设置提醒")
     if payload.task_reminders_enabled is not None:
         profile.task_reminders_enabled = payload.task_reminders_enabled
     if payload.habit_reminders_enabled is not None:
@@ -262,3 +259,42 @@ async def update_notification_settings(
         profile.project_activity_enabled = payload.project_activity_enabled
     await db.commit()
     return await load_me(db, auth.user)
+
+
+@router.post("/profile/avatar", response_model=AppMeOut)
+async def upload_avatar(
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    file: Annotated[UploadFile, File()],
+) -> AppMeOut:
+    await save_avatar(auth.user.id, file)
+    auth.user.avatar_url = avatar_url_for(auth.user.id)
+    await db.commit()
+    return await load_me(db, auth.user)
+
+
+@router.get("/avatars/{user_id}")
+async def get_avatar(
+    user_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> FileResponse:
+    """头像对已登录用户可见，但图片组件不便带 token，因此按 UUID + 版本号公开读取。"""
+    user = await db.get(AppUser, user_id)
+    if user is None or not user.avatar_url:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
+    path = avatar_path(user_id)
+    if path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
+    media_type = {
+        ".jpg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+    }.get(path.suffix, "application/octet-stream")
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "public, max-age=604800",
+        },
+    )
