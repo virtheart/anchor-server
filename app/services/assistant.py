@@ -11,9 +11,9 @@ import httpx
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.models.app_user import AppUserProfile
 from app.models.task import Project, Task
+from app.services.assistant_settings import AssistantSettings, get_assistant_settings
 
 LUNCH_START = 12 * 60
 LUNCH_MINUTES = 60
@@ -250,14 +250,16 @@ def _token_count(value: object) -> int | None:
     return value if isinstance(value, int) and value >= 0 else None
 
 
-def _parse_deepseek_response(data: object, usage: LLMUsage | None) -> object | None:
+def _parse_deepseek_response(
+    data: object, usage: LLMUsage | None, fallback_model: str
+) -> object | None:
     if not isinstance(data, dict):
         return None
     if usage is not None:
         raw_usage = data.get("usage")
         raw_usage = raw_usage if isinstance(raw_usage, dict) else {}
         model = data.get("model")
-        usage.model = model if isinstance(model, str) else settings.deepseek_model
+        usage.model = model if isinstance(model, str) else fallback_model
         usage.prompt_tokens = _token_count(raw_usage.get("prompt_tokens"))
         usage.completion_tokens = _token_count(raw_usage.get("completion_tokens"))
     content = data["choices"][0]["message"]["content"]
@@ -266,13 +268,15 @@ def _parse_deepseek_response(data: object, usage: LLMUsage | None) -> object | N
     return json.loads(content)
 
 
-async def _call_deepseek(prompt: str, usage: LLMUsage | None = None) -> object | None:
-    api_key = settings.deepseek_api_key.get_secret_value()
-    if not api_key:
+async def _call_deepseek(
+    config: AssistantSettings, prompt: str, usage: LLMUsage | None = None
+) -> object | None:
+    api_key = config.secret_value
+    if not config.enabled or not api_key:
         return None
-    url = f"{settings.deepseek_base_url.rstrip('/')}/chat/completions"
+    url = f"{config.base_url.rstrip('/')}/chat/completions"
     body = {
-        "model": settings.deepseek_model,
+        "model": config.model,
         "messages": [
             {"role": "system", "content": "你只输出合法 JSON，不输出多余文字。"},
             {"role": "user", "content": prompt},
@@ -283,7 +287,7 @@ async def _call_deepseek(prompt: str, usage: LLMUsage | None = None) -> object |
     }
     try:
         async with httpx.AsyncClient(
-            timeout=settings.deepseek_timeout_seconds, trust_env=False
+            timeout=config.timeout_seconds, trust_env=False
         ) as client:
             response = await client.post(
                 url,
@@ -291,7 +295,7 @@ async def _call_deepseek(prompt: str, usage: LLMUsage | None = None) -> object |
                 headers={"Authorization": f"Bearer {api_key}"},
             )
             response.raise_for_status()
-            return _parse_deepseek_response(response.json(), usage)
+            return _parse_deepseek_response(response.json(), usage, config.model)
     except Exception:
         return None
 
@@ -304,7 +308,9 @@ async def generate_plan(
     if not tasks:
         return heuristic_plan(tasks, start, end)
 
-    payload = await _call_deepseek(_prompt(day, tasks, start, end), usage)
+    payload = await _call_deepseek(
+        await get_assistant_settings(db), _prompt(day, tasks, start, end), usage
+    )
     parsed = _parse_payload(payload, tasks, start, end)
     if parsed is None:
         return heuristic_plan(tasks, start, end)
@@ -564,7 +570,9 @@ async def chat(
     usage: LLMUsage | None = None,
 ) -> tuple[str, list[dict[str, object]], str]:
     ctx = await load_context(db, user_id)
-    payload = await _call_deepseek(_chat_prompt(ctx, messages), usage)
+    payload = await _call_deepseek(
+        await get_assistant_settings(db), _chat_prompt(ctx, messages), usage
+    )
     if isinstance(payload, dict):
         reply = payload.get("reply")
         if isinstance(reply, str) and reply.strip():
@@ -648,7 +656,11 @@ async def breakdown(
     final_title = (title or "").strip()
     if not final_title:
         raise ValueError("请选择或输入要拆解的任务")
-    payload = await _call_deepseek(_breakdown_prompt(final_title, description or ""), usage)
+    payload = await _call_deepseek(
+        await get_assistant_settings(db),
+        _breakdown_prompt(final_title, description or ""),
+        usage,
+    )
     parsed = _parse_steps(payload)
     if parsed is not None:
         summary, steps = parsed
@@ -743,7 +755,9 @@ async def brain_dump(
     db: AsyncSession, user_id: UUID, text: str, *, usage: LLMUsage | None = None
 ) -> tuple[list[dict[str, object]], str]:
     ctx = await load_context(db, user_id)
-    payload = await _call_deepseek(_dump_prompt(text, ctx), usage)
+    payload = await _call_deepseek(
+        await get_assistant_settings(db), _dump_prompt(text, ctx), usage
+    )
     tasks = _parse_dump_tasks(payload, ctx)
     if tasks:
         return tasks, "deepseek"
@@ -876,7 +890,9 @@ async def rebalance(
     ]
     if not tasks:
         return "未来 7 天还没有排期任务，先安排几件重要的事再来看平衡。", [], "heuristic"
-    payload = await _call_deepseek(_rebalance_prompt(ctx, tasks), usage)
+    payload = await _call_deepseek(
+        await get_assistant_settings(db), _rebalance_prompt(ctx, tasks), usage
+    )
     parsed = _parse_moves(payload, ctx, tasks)
     if parsed is not None:
         summary, moves = parsed

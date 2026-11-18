@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import formataddr
+from html import escape
 from uuid import UUID
 
 import aiosmtplib
@@ -143,6 +144,66 @@ async def send_test_email(
     outbox.locked_by = None
     await session.flush()
     return outbox
+
+
+async def send_feedback_notification(
+    config: EmailSettings,
+    *,
+    to: str,
+    feedback_id: UUID,
+    user_label: str,
+    category: str,
+    content: str,
+    contact: str | None,
+    page: str | None,
+    app_version: str | None,
+    platform: str | None,
+) -> None:
+    category_label = {"bug": "问题反馈", "idea": "功能建议", "other": "其他反馈"}.get(
+        category, category
+    )
+    now = datetime.now(UTC)
+    lines = [
+        "Anchor 收到一条新的意见反馈。",
+        "",
+        f"反馈编号：{feedback_id}",
+        f"用户：{user_label}",
+        f"类型：{category_label}",
+        f"联系方式：{contact or '未填写'}",
+        f"页面：{page or '未填写'}",
+        f"版本 / 平台：{app_version or '-'} / {platform or '-'}",
+        f"时间：{now.isoformat()}",
+        "",
+        "反馈内容：",
+        content,
+    ]
+    safe_content = escape(content).replace("\n", "<br>")
+    html_body = (
+        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',sans-serif;'
+        'max-width:640px;margin:0 auto;padding:24px;color:#15161B">'
+        '<h2 style="margin:0 0 12px;font-size:20px">新的意见反馈</h2>'
+        '<table style="width:100%;border-collapse:collapse;font-size:14px;line-height:1.6">'
+        f'<tr><td style="color:#6F6F76;width:96px">用户</td><td>{escape(user_label)}</td></tr>'
+        f'<tr><td style="color:#6F6F76">类型</td><td>{escape(category_label)}</td></tr>'
+        f'<tr><td style="color:#6F6F76">联系方式</td><td>{escape(contact or "未填写")}</td></tr>'
+        f'<tr><td style="color:#6F6F76">页面</td><td>{escape(page or "未填写")}</td></tr>'
+        f'<tr><td style="color:#6F6F76">版本 / 平台</td><td>{escape(app_version or "-")} / '
+        f'{escape(platform or "-")}</td></tr>'
+        f'<tr><td style="color:#6F6F76">时间</td><td>{now.isoformat()}</td></tr>'
+        "</table>"
+        '<div style="margin-top:20px;padding:16px;background:#F7F7F8;border-radius:10px;'
+        'font-size:14px;line-height:1.7;white-space:normal">'
+        f"{safe_content}</div>"
+        f'<p style="margin:20px 0 0;color:#8A8F99;font-size:12px">反馈编号：{feedback_id}</p>'
+        "</div>"
+    )
+    await send_email(
+        config,
+        to=[to],
+        subject=f"[Anchor 反馈] {category_label} · {user_label}",
+        text_body="\n".join(lines),
+        html_body=html_body,
+    )
 
 
 async def send_verification_code_email(

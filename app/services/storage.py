@@ -1,21 +1,25 @@
-"""附件本地存储。
+"""对象存储附件。
 
-先用本地目录承载上传；接口层只依赖 [SavedUpload]，后续换 S3 时
-只需替换 [save_upload] / [delete_file] / [file_path] 的实现。
+所有文件写入私有 S3 兼容对象存储；接口只依赖 [SavedUpload] 与存储键，
+下载由后端鉴权后流式转发，不暴露长期公开地址。
 """
 
 from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-import anyio
 from fastapi import HTTPException, UploadFile, status
+from structlog import get_logger
 
-from app.core.config import settings
+from app.services import s3_media
+from app.services.storage_settings import StorageSettings
+
+logger = get_logger(__name__)
 
 _SAFE_EXT = re.compile(r"^[A-Za-z0-9]{1,10}$")
 _UNSAFE_NAME = re.compile(r"[\x00-\x1f\x7f/\\]")
@@ -30,18 +34,6 @@ class SavedUpload:
     size_bytes: int
 
 
-def upload_root() -> Path:
-    return Path(settings.upload_dir).resolve()
-
-
-def file_path(storage_key: str) -> Path:
-    root = upload_root()
-    path = (root / storage_key).resolve()
-    if root not in path.parents:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件不存在")
-    return path
-
-
 def _clean_name(name: str | None) -> str:
     if not name:
         return "attachment"
@@ -54,9 +46,18 @@ def _extension(name: str) -> str:
     return suffix.lower() if _SAFE_EXT.fullmatch(suffix) else ""
 
 
-async def save_upload(upload: UploadFile) -> SavedUpload:
+def require_storage(config: StorageSettings) -> None:
+    if not config.ready:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="对象存储未配置，请联系管理员",
+        )
+
+
+async def save_upload(config: StorageSettings, upload: UploadFile) -> SavedUpload:
+    require_storage(config)
     original = _clean_name(upload.filename)
-    limit = settings.upload_max_bytes
+    limit = config.upload_max_bytes
     buffer = bytearray()
     while chunk := await upload.read(1024 * 512):
         buffer.extend(chunk)
@@ -73,11 +74,18 @@ async def save_upload(upload: UploadFile) -> SavedUpload:
     now = datetime.now(UTC)
     ext = _extension(original)
     stored = f"{uuid.uuid4().hex}{'.' + ext if ext else ''}"
-    key = f"{now:%Y/%m}/{stored}"
-    target = upload_root() / key
-    await anyio.to_thread.run_sync(target.parent.mkdir, 0o755, True, True)
-    await anyio.to_thread.run_sync(target.write_bytes, bytes(buffer))
-    await anyio.to_thread.run_sync(target.chmod, 0o600)
+    key = config.key(f"attachments/{now:%Y/%m}/{stored}")
+    try:
+        await s3_media.put_object(
+            config,
+            key,
+            bytes(buffer),
+            content_type=(upload.content_type or "application/octet-stream")[:120],
+        )
+    except s3_media.ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="附件上传失败，请稍后重试"
+        ) from exc
     return SavedUpload(
         original_name=original,
         stored_name=stored,
@@ -87,9 +95,35 @@ async def save_upload(upload: UploadFile) -> SavedUpload:
     )
 
 
-async def delete_file(storage_key: str) -> None:
-    try:
-        path = file_path(storage_key)
-    except HTTPException:
+async def delete_file(config: StorageSettings, storage_key: str) -> None:
+    if not config.ready:
         return
-    await anyio.to_thread.run_sync(lambda: path.unlink(missing_ok=True))
+    try:
+        await s3_media.delete_object(config, storage_key)
+    except s3_media.ObjectStorageError:
+        logger.warning("对象存储删除失败", key=storage_key)
+
+
+async def iter_file(config: StorageSettings, storage_key: str) -> AsyncIterator[bytes]:
+    require_storage(config)
+    try:
+        async for chunk in s3_media.iter_object(config, storage_key):
+            yield chunk
+    except s3_media.ObjectNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="附件文件已丢失"
+        ) from exc
+    except s3_media.ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="附件读取失败，请稍后重试"
+        ) from exc
+
+
+async def file_exists(config: StorageSettings, storage_key: str) -> bool:
+    require_storage(config)
+    try:
+        return await s3_media.object_exists(config, storage_key)
+    except s3_media.ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="附件读取失败，请稍后重试"
+        ) from exc

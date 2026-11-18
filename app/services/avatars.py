@@ -1,28 +1,24 @@
-"""用户头像本地存储。
+"""用户头像对象存储。
 
-一张头像一个文件：`{upload_dir}/avatars/{user_id}.{ext}`。
-头像 URL 带随机版本号用于客户端缓存失效，文件本身按用户覆盖。
+头像是私有桶中的固定对象 `{prefix}/avatars/{user_id}/avatar`，
+读取时由 API 校验后 307 跳转到短时签名 URL，不生成永久公开地址。
 """
 
 from __future__ import annotations
 
 import uuid
-from pathlib import Path
 from uuid import UUID
 
-import anyio
 from fastapi import HTTPException, UploadFile, status
 
 from app.core.config import settings
+from app.services import s3_media
+from app.services.storage import require_storage
+from app.services.storage_settings import StorageSettings
 
 
-def avatar_dir() -> Path:
-    return Path(settings.upload_dir).resolve() / "avatars"
-
-
-def avatar_path(user_id: UUID) -> Path | None:
-    matches = sorted(avatar_dir().glob(f"{user_id}.*"))
-    return matches[0] if matches else None
+def avatar_object_key(config: StorageSettings, user_id: UUID) -> str:
+    return config.key(f"avatars/{user_id}/avatar")
 
 
 def avatar_url_for(user_id: UUID) -> str:
@@ -39,8 +35,9 @@ def _sniff_image(data: bytes) -> tuple[str, str] | None:
     return None
 
 
-async def save_avatar(user_id: UUID, upload: UploadFile) -> None:
-    limit = settings.avatar_max_bytes
+async def save_avatar(config: StorageSettings, user_id: UUID, upload: UploadFile) -> None:
+    require_storage(config)
+    limit = config.avatar_max_bytes
     buffer = bytearray()
     while chunk := await upload.read(256 * 1024):
         buffer.extend(chunk)
@@ -58,13 +55,29 @@ async def save_avatar(user_id: UUID, upload: UploadFile) -> None:
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="仅支持 JPG / PNG / WebP 图片",
         )
-    _, ext = sniffed
+    content_type, _ = sniffed
+    try:
+        await s3_media.put_object(
+            config,
+            avatar_object_key(config, user_id),
+            bytes(buffer),
+            content_type=content_type,
+            cache_control="private, max-age=3600",
+        )
+    except s3_media.ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="头像上传失败，请稍后重试"
+        ) from exc
 
-    directory = avatar_dir()
-    await anyio.to_thread.run_sync(directory.mkdir, 0o755, True, True)
-    target = directory / f"{user_id}.{ext}"
-    stale = [path for path in directory.glob(f"{user_id}.*") if path != target]
-    await anyio.to_thread.run_sync(target.write_bytes, bytes(buffer))
-    await anyio.to_thread.run_sync(target.chmod, 0o600)
-    for path in stale:
-        await anyio.to_thread.run_sync(path.unlink)
+
+async def avatar_signed_url(config: StorageSettings, user_id: UUID) -> str | None:
+    require_storage(config)
+    key = avatar_object_key(config, user_id)
+    try:
+        if not await s3_media.object_exists(config, key):
+            return None
+        return s3_media.presigned_get_url(config, key)
+    except s3_media.ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="头像读取失败，请稍后重试"
+        ) from exc

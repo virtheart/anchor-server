@@ -5,20 +5,39 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from structlog import get_logger
 
 from app.api.router import api_router
 from app.core.config import settings
-from app.core.db import engine
+from app.core.db import SessionLocal, engine
 from app.core.logging import configure_logging
 from app.core.rate_limit import RateLimitMiddleware
 from app.core.redis import redis
 from app.services.alerts import run_alert_scheduler
+from app.services.assistant_settings import ensure_assistant_settings_seeded
 from app.services.reminders import run_reminder_scheduler
+from app.services.storage_settings import ensure_storage_settings_seeded
+
+logger = get_logger(__name__)
+
+
+async def _seed_settings() -> None:
+    try:
+        async with SessionLocal() as session:
+            if await ensure_storage_settings_seeded(session):
+                await session.commit()
+                logger.info("已从环境变量导入对象存储配置")
+            if await ensure_assistant_settings_seeded(session):
+                await session.commit()
+                logger.info("已从环境变量导入 AI 助手配置")
+    except Exception as exc:  # 启动阶段允许后台稍后手动配置
+        logger.warning("后台配置导入失败", error=type(exc).__name__, detail=str(exc)[:300])
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     configure_logging()
+    await _seed_settings()
     stop_event = asyncio.Event()
     worker = (
         asyncio.create_task(run_reminder_scheduler(stop_event))

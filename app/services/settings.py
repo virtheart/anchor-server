@@ -24,6 +24,7 @@ EMAIL_FIELD_KEYS: dict[str, str] = {
     "from_address": f"{EMAIL_KEY_PREFIX}from_address",
     "reply_to": f"{EMAIL_KEY_PREFIX}reply_to",
     "timeout_seconds": f"{EMAIL_KEY_PREFIX}timeout_seconds",
+    "feedback_recipient": f"{EMAIL_KEY_PREFIX}feedback_recipient",
 }
 EMAIL_PASSWORD_KEY = f"{EMAIL_KEY_PREFIX}password"
 
@@ -41,13 +42,14 @@ class EmailSettings(BaseModel):
     from_address: str = Field(default="notify@virtheart.com", max_length=320)
     reply_to: str | None = Field(default=None, max_length=320)
     timeout_seconds: int = Field(default=15, ge=3, le=120)
+    feedback_recipient: str | None = Field(default="chenchun@virtheart.com", max_length=320)
 
     @field_validator("host", "username", "from_name")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("from_address", "reply_to")
+    @field_validator("from_address", "reply_to", "feedback_recipient")
     @classmethod
     def validate_address(cls, value: str | None) -> str | None:
         if value is None or value.strip() == "":
@@ -71,6 +73,7 @@ class EmailSettingsUpdate(BaseModel):
     from_address: str = Field(max_length=320)
     reply_to: str | None = Field(default=None, max_length=320)
     timeout_seconds: int = Field(default=15, ge=3, le=120)
+    feedback_recipient: str | None = Field(default="chenchun@virtheart.com", max_length=320)
     clear_password: bool = False
 
     @field_validator("host", "username", "from_name")
@@ -78,7 +81,7 @@ class EmailSettingsUpdate(BaseModel):
     def strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("from_address", "reply_to")
+    @field_validator("from_address", "reply_to", "feedback_recipient")
     @classmethod
     def validate_address(cls, value: str | None) -> str | None:
         if value is None or value.strip() == "":
@@ -99,6 +102,7 @@ class EmailSettingsView(BaseModel):
     from_address: str
     reply_to: str | None
     timeout_seconds: int
+    feedback_recipient: str | None
     password_set: bool
     updated_at: datetime | None
 
@@ -134,6 +138,7 @@ def _to_view(settings: EmailSettings, updated_at: datetime | None) -> EmailSetti
         from_address=settings.from_address,
         reply_to=settings.reply_to,
         timeout_seconds=settings.timeout_seconds,
+        feedback_recipient=settings.feedback_recipient,
         password_set=bool(settings.password),
         updated_at=updated_at,
     )

@@ -7,10 +7,10 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
 from app.core.redis import redis
 from app.models.app_user import AppUser
 from app.models.membership import AppUserMembership, MembershipRedemption, RedemptionCode
+from app.services.assistant_settings import get_assistant_settings
 
 PLAN_FREE = "free"
 PLAN_PRO = "pro"
@@ -36,18 +36,13 @@ class MembershipState:
     active: bool
     expires_at: datetime | None
     daily_limit: int
+    pro_daily_limit: int
 
 
 @dataclass(slots=True)
 class RedeemResult:
     state: MembershipState
     redemption: MembershipRedemption
-
-
-def daily_limit_for(plan: str) -> int:
-    if plan == PLAN_PRO:
-        return settings.assistant_pro_daily_limit
-    return settings.assistant_daily_limit
 
 
 def normalize_code(raw: str) -> str:
@@ -74,12 +69,15 @@ async def membership_state(
 ) -> MembershipState:
     membership = await active_membership(db, user_id, now=now)
     plan = PLAN_PRO if membership is not None else PLAN_FREE
+    assistant = await get_assistant_settings(db)
+    daily_limit = assistant.pro_daily_limit if plan == PLAN_PRO else assistant.free_daily_limit
     return MembershipState(
         plan=plan,
         plan_name=PLAN_NAMES[plan],
         active=membership is not None,
         expires_at=membership.expires_at if membership is not None else None,
-        daily_limit=daily_limit_for(plan),
+        daily_limit=daily_limit,
+        pro_daily_limit=assistant.pro_daily_limit,
     )
 
 

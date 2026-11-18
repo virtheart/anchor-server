@@ -8,7 +8,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.app_dependencies import AppAuth, get_current_app_auth
-from app.core.config import settings
 from app.core.db import get_session
 from app.core.redis import redis
 from app.models.membership import MembershipRedemption, RedemptionCode
@@ -94,7 +93,7 @@ async def _view(db: AsyncSession, user_id: UUID) -> MembershipOut:
         active=state.active,
         expires_at=state.expires_at,
         assistant_daily_limit=state.daily_limit,
-        pro_daily_limit=settings.assistant_pro_daily_limit,
+        pro_daily_limit=state.pro_daily_limit,
         assistant_used_today=await membership_service.assistant_used_today(
             user_id, datetime.now(UTC).date()
         ),

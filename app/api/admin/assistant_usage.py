@@ -9,8 +9,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.admin.dependencies import AdminAuth, get_current_auth
-from app.core.config import settings
 from app.core.db import get_session
+from app.services.assistant_settings import get_assistant_settings
 
 router = APIRouter(prefix="/assistant-usage", tags=["admin-assistant"])
 
@@ -165,6 +165,7 @@ async def assistant_usage(
         )
     ).all()
 
+    assistant = await get_assistant_settings(db)
     return UsageResponse(
         range=UsageRange(days=days, start=start, end=end, timezone=TIMEZONE),
         totals=UsageTotals(
@@ -203,5 +204,5 @@ async def assistant_usage(
             )
             for row in top_rows
         ],
-        daily_limit=settings.assistant_daily_limit,
+        daily_limit=assistant.free_daily_limit,
     )

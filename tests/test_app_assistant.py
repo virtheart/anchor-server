@@ -8,11 +8,11 @@ import pytest
 from sqlalchemy import delete, func, select
 
 from app.core.app_tokens import create_access_token
-from app.core.config import settings
 from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserProfile, AppUserSession
 from app.models.assistant import AssistantUsage
 from app.services import assistant as assistant_service
+from app.services.assistant_settings import AssistantSettings
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +23,7 @@ async def _dispose_db_engine() -> AsyncIterator[None]:
 
 @pytest.fixture(autouse=True)
 async def _fake_deepseek(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _none(_: str, usage=None) -> object | None:
+    async def _none(_config, _prompt, usage=None) -> object | None:
         return None
 
     monkeypatch.setattr(assistant_service, "_call_deepseek", _none)
@@ -146,7 +146,7 @@ async def test_plan_uses_deepseek_and_sorts_blocks(
         client, user.headers, title="整理周报", priority=3, duration=30, day=day
     )
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         return {
             "summary": "上午专注评审，下午收尾周报。",
             "blocks": [
@@ -197,7 +197,7 @@ async def test_plan_drops_unknown_task_ids(
     day = date.today().isoformat()
     await _create_task(client, user.headers, title="真实任务", priority=2, duration=45, day=day)
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         return {
             "summary": "编造内容",
             "blocks": [
@@ -229,7 +229,7 @@ async def test_plan_empty_day_skips_model(
     user = await make_user()
     called = False
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         nonlocal called
         called = True
         return {}
@@ -250,7 +250,11 @@ async def test_plan_daily_quota(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     user = await make_user()
-    monkeypatch.setattr(settings, "assistant_daily_limit", 1)
+
+    async def _limits(_db):
+        return AssistantSettings(free_daily_limit=1, pro_daily_limit=1)
+
+    monkeypatch.setattr("app.services.membership.get_assistant_settings", _limits)
 
     first = await client.post("/api/app/assistant/plan", headers=user.headers, json={})
     assert first.status_code == 200, first.text
@@ -275,7 +279,7 @@ async def test_chat_validates_actions_and_records_usage(
         day=day.isoformat(),
     )
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         return {
             "reply": "把周会准备挪到明天上午，并优先处理。",
             "actions": [
@@ -367,7 +371,7 @@ async def test_breakdown_uses_task_and_steps(
         day=date.today().isoformat(),
     )
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         return {
             "summary": "先梳理目标，再收集材料，最后彩排。",
             "steps": [
@@ -423,7 +427,7 @@ async def test_brain_dump_drops_unknown_project_and_date(
 ) -> None:
     user = await make_user()
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         return {
             "tasks": [
                 {
@@ -468,7 +472,7 @@ async def test_rebalance_keeps_only_owned_moves(
     )
     target = (today + timedelta(days=2)).isoformat()
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         return {
             "summary": "把重任务挪到后天。",
             "moves": [
@@ -496,7 +500,7 @@ def test_parse_deepseek_response_captures_usage() -> None:
         "choices": [{"message": {"content": '{"reply": "好"}'}}],
     }
     usage = assistant_service.LLMUsage()
-    payload = assistant_service._parse_deepseek_response(data, usage)
+    payload = assistant_service._parse_deepseek_response(data, usage, "deepseek-chat")
     assert payload == {"reply": "好"}
     assert usage.model == "deepseek-chat"
     assert usage.prompt_tokens == 321
@@ -514,7 +518,7 @@ async def test_plan_records_deepseek_tokens(
         client, user.headers, title="记录用量", priority=2, duration=30, day=day
     )
 
-    async def _fake(_: str, usage=None) -> object:
+    async def _fake(_config, _prompt, usage=None) -> object:
         if usage is not None:
             usage.model = "deepseek-chat"
             usage.prompt_tokens = 333

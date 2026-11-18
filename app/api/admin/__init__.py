@@ -4,6 +4,7 @@ from app.api.admin import (
     admins,
     alipay_settings,
     app_users,
+    assistant_settings,
     assistant_usage,
     auth,
     auth_settings,
@@ -18,6 +19,7 @@ from app.api.admin import (
     push_settings,
     search_ops,
     sms_settings,
+    storage_settings,
     system_ops,
 )
 
@@ -28,6 +30,8 @@ router.include_router(system_ops.router)
 router.include_router(auth_settings.router)
 router.include_router(email_settings.router)
 router.include_router(sms_settings.router)
+router.include_router(storage_settings.router)
+router.include_router(assistant_settings.router)
 router.include_router(oauth_settings.router)
 router.include_router(alipay_settings.router)
 router.include_router(douyin_settings.router)

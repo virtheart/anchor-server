@@ -55,13 +55,10 @@ class Settings(BaseSettings):
     search_index_prefix: str = "anchor"
     search_timeout_seconds: float = 2.0
 
-    upload_dir: str = "data/uploads"
-    upload_max_bytes: int = 20 * 1024 * 1024
-    avatar_max_bytes: int = 5 * 1024 * 1024
-
+    # 兼容首次启动时从环境变量导入 AI 助手配置；日常由管理后台维护。
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-chat"
+    deepseek_model: str = "deepseek-flash"
     deepseek_timeout_seconds: float = 30.0
     assistant_daily_limit: int = 60
     assistant_pro_daily_limit: int = 200
@@ -72,12 +69,15 @@ class Settings(BaseSettings):
     meili_master_key: str
     rabbitmq_url: str
 
-    s3_endpoint: str
-    s3_bucket: str
+    # 兼容首次启动时从环境变量导入对象存储配置；日常由管理后台维护。
+    s3_endpoint: str = ""
+    s3_bucket: str = ""
     s3_region: str = "us-east-1"
-    s3_access_key: str
-    s3_secret_key: str
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
     s3_force_path_style: bool = True
+    s3_key_prefix: str = "anchor"
+    s3_signed_url_ttl_seconds: int = 3600
 
     cors_origins: list[str] = Field(
         default_factory=lambda: [

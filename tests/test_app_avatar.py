@@ -11,7 +11,6 @@ from sqlalchemy import delete
 from app.core.app_tokens import create_access_token
 from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserSession
-from app.services.avatars import avatar_dir
 
 PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -49,8 +48,6 @@ async def _delete_user(user_id: UUID) -> None:
     async with SessionLocal() as db:
         await db.execute(delete(AppUser).where(AppUser.id == user_id))
         await db.commit()
-    for path in avatar_dir().glob(f"{user_id}.*"):
-        path.unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -73,6 +70,7 @@ async def test_upload_avatar_requires_auth(client: httpx.AsyncClient) -> None:
 async def test_upload_and_fetch_avatar(
     client: httpx.AsyncClient,
     account: tuple[UUID, dict[str, str]],
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
 ) -> None:
     user_id, headers = account
 
@@ -88,16 +86,21 @@ async def test_upload_and_fetch_avatar(
     assert url.startswith(f"/api/app/avatars/{user_id}?v=")
 
     image = await client.get(url)
-    assert image.status_code == 200
-    assert image.headers["content-type"] == "image/png"
-    assert image.headers["cache-control"] == "public, max-age=604800"
+    assert image.status_code == 307
+    location = image.headers["location"]
+    assert location.startswith("https://signed.example/")
+    assert f"anchor-test/avatars/{user_id}/avatar" in location
+    assert image.headers["cache-control"] == "private, max-age=60"
     assert image.headers["x-content-type-options"] == "nosniff"
-    assert image.content == PNG_1PX
+
+    key = f"anchor-test/avatars/{user_id}/avatar"
+    assert fake_object_storage[("anchor-test", key)] == (PNG_1PX, "image/png")
 
 
-async def test_replace_avatar_keeps_single_file(
+async def test_replace_avatar_keeps_single_object(
     client: httpx.AsyncClient,
     account: tuple[UUID, dict[str, str]],
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
 ) -> None:
     user_id, headers = account
 
@@ -119,12 +122,13 @@ async def test_replace_avatar_keeps_single_file(
     second_url = second.json()["user"]["avatar_url"]
     assert second_url.rsplit("v=", 1)[1] != first_version
 
-    paths = list(avatar_dir().glob(f"{user_id}.*"))
-    assert len(paths) == 1
-    assert paths[0].suffix == ".jpg"
+    key = f"anchor-test/avatars/{user_id}/avatar"
+    assert fake_object_storage[("anchor-test", key)] == (JPEG_STUB, "image/jpeg")
+    assert len(fake_object_storage) == 1
 
     image = await client.get(second_url)
-    assert image.headers["content-type"] == "image/jpeg"
+    assert image.status_code == 307
+    assert f"anchor-test/avatars/{user_id}/avatar" in image.headers["location"]
 
 
 async def test_upload_rejects_non_image(

@@ -7,10 +7,11 @@ from fastapi import APIRouter, Response, status
 from sqlalchemy import text
 
 from app.core.config import settings
-from app.core.db import engine
+from app.core.db import SessionLocal, engine
 from app.core.rabbit import ping_rabbitmq
 from app.core.redis import redis
-from app.core.s3 import ping_s3
+from app.services.s3_media import ObjectStorageNotConfigured, ping_bucket
+from app.services.storage_settings import get_storage_settings
 
 router = APIRouter(tags=["health"])
 
@@ -56,7 +57,11 @@ async def _check_rabbitmq() -> None:
 
 
 async def _check_s3() -> None:
-    await ping_s3()
+    async with SessionLocal() as session:
+        config = await get_storage_settings(session)
+    if not config.ready:
+        raise ObjectStorageNotConfigured("对象存储未配置")
+    await ping_bucket(config)
 
 
 @router.get("/health")

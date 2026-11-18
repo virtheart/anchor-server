@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Annotated
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +19,8 @@ from app.models.sharing import ProjectMember
 from app.models.task import Project, Task
 from app.services.activity import record_activity
 from app.services.notifications import emit_notification, publish_notifications
-from app.services.storage import delete_file, file_path, save_upload
+from app.services.storage import delete_file, file_exists, iter_file, save_upload
+from app.services.storage_settings import get_storage_settings
 from app.services.task_access import accessible_task
 
 router = APIRouter(prefix="/app", tags=["app-collaboration"])
@@ -96,6 +98,16 @@ def _attachment_out(item: TaskAttachment, uploader: AppUser | None) -> Attachmen
         download_path=f"/app/attachments/{item.id}",
         created_at=item.created_at,
     )
+
+
+def _content_disposition(filename: str) -> str:
+    fallback = "".join(
+        char if 32 <= ord(char) < 127 and char not in {'"', "\\"} else "_"
+        for char in filename
+    )[:120]
+    fallback_name = fallback or "attachment"
+    encoded = quote(filename)
+    return f'attachment; filename="{fallback_name}"; filename*=UTF-8\'\'{encoded}'
 
 
 async def _can_moderate(db: AsyncSession, task: Task, user_id: UUID) -> bool:
@@ -327,7 +339,8 @@ async def upload_attachment(
     file: Annotated[UploadFile, File()],
 ) -> AttachmentOut:
     task = await accessible_task(db, auth.user.id, task_id)
-    saved = await save_upload(file)
+    config = await get_storage_settings(db)
+    saved = await save_upload(config, file)
     item = TaskAttachment(
         task_id=task.id,
         uploader_id=auth.user.id,
@@ -350,7 +363,7 @@ async def upload_attachment(
         await db.commit()
     except Exception:
         await db.rollback()
-        await delete_file(saved.storage_key)
+        await delete_file(config, saved.storage_key)
         raise
     return _attachment_out(item, auth.user)
 
@@ -360,21 +373,23 @@ async def download_attachment(
     attachment_id: UUID,
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
-) -> FileResponse:
+) -> StreamingResponse:
     item = await db.get(TaskAttachment, attachment_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件不存在")
     await accessible_task(db, auth.user.id, item.task_id)
-    path = file_path(item.storage_key)
-    if not path.exists():
+    config = await get_storage_settings(db)
+    if not await file_exists(config, item.storage_key):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件文件已丢失")
-    return FileResponse(
-        path,
+    disposition = _content_disposition(item.original_name)
+    return StreamingResponse(
+        iter_file(config, item.storage_key),
         media_type=item.content_type,
-        filename=item.original_name,
         headers={
+            "Content-Disposition": disposition,
+            "Content-Length": str(item.size_bytes),
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=300",
+            "Cache-Control": "private, max-age=0",
         },
     )
 
@@ -398,7 +413,8 @@ async def delete_attachment(
             status_code=status.HTTP_403_FORBIDDEN, detail="只能删除自己上传的附件"
         )
     storage_key = item.storage_key
+    config = await get_storage_settings(db)
     await db.delete(item)
     await db.commit()
-    await delete_file(storage_key)
+    await delete_file(config, storage_key)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

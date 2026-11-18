@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.app_tokens import create_access_token
@@ -28,10 +29,23 @@ async def issue_app_session(
 ) -> IssuedSession:
     now = datetime.now(UTC)
     refresh_token = generate_session_token()
+    device_label = (device_name or user_agent or "未知设备").strip()[:120] or "未知设备"
+    if device_name or user_agent:
+        # 同一设备重新登录时只保留最新会话，避免“设备数”随登录次数增长。
+        await db.execute(
+            update(AppUserSession)
+            .where(
+                AppUserSession.app_user_id == user.id,
+                AppUserSession.device_name == device_label,
+                AppUserSession.revoked_at.is_(None),
+                AppUserSession.expires_at > now,
+            )
+            .values(revoked_at=now)
+        )
     app_session = AppUserSession(
         app_user_id=user.id,
         refresh_token_hash=hash_session_token(refresh_token),
-        device_name=(device_name or user_agent or "未知设备")[:120],
+        device_name=device_label,
         ip=ip,
         user_agent=user_agent,
         expires_at=now + timedelta(days=settings.app_refresh_token_days),

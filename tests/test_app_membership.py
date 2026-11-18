@@ -22,6 +22,7 @@ from app.core.security import (
 from app.models.admin import AdminSession, AdminUser
 from app.models.app_user import AppUser, AppUserSession
 from app.models.membership import AppUserMembership, MembershipRedemption, RedemptionCode
+from app.services.assistant_settings import AssistantSettings, get_assistant_settings
 
 
 @pytest.fixture(autouse=True)
@@ -115,9 +116,11 @@ async def test_membership_defaults_to_free(
     response = await client.get("/api/app/membership", headers=user.headers)
     assert response.status_code == 200
     body = response.json()
+    async with SessionLocal() as db:
+        assistant = await get_assistant_settings(db)
     assert body["plan"] == "free"
     assert body["active"] is False
-    assert body["assistant_daily_limit"] == settings.assistant_daily_limit
+    assert body["assistant_daily_limit"] == assistant.free_daily_limit
     assert body["expires_at"] is None
     assert body["redemptions"] == []
 
@@ -137,9 +140,11 @@ async def test_redeem_extends_and_rejects_reuse(
         )
         assert response.status_code == 200, response.text
         first = response.json()["membership"]
+        async with SessionLocal() as db:
+            assistant = await get_assistant_settings(db)
         assert first["plan"] == "pro"
         assert first["active"] is True
-        assert first["assistant_daily_limit"] == settings.assistant_pro_daily_limit
+        assert first["assistant_daily_limit"] == assistant.pro_daily_limit
         first_expiry = datetime.fromisoformat(first["expires_at"])
 
         duplicate = await client.post(
@@ -197,8 +202,11 @@ async def test_multiuser_code_and_ai_limit_by_plan(
     free_user = await make_user()
     pro_user = await make_user()
     code_id, code = await _seed_code(duration_days=1, max_uses=2)
-    monkeypatch.setattr(settings, "assistant_daily_limit", 2)
-    monkeypatch.setattr(settings, "assistant_pro_daily_limit", 3)
+
+    async def _limits(_db):
+        return AssistantSettings(free_daily_limit=2, pro_daily_limit=3)
+
+    monkeypatch.setattr("app.services.membership.get_assistant_settings", _limits)
     try:
         response = await client.post(
             "/api/app/membership/redeem",

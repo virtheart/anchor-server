@@ -142,7 +142,13 @@ class AppUserDetail(AppUserListItem):
 async def _active_session_count(db: AsyncSession, user_id: UUID) -> int:
     now = datetime.now(UTC)
     result = await db.execute(
-        select(func.count())
+        select(
+            func.count(
+                func.distinct(
+                    func.coalesce(AppUserSession.device_name, AppUserSession.user_agent, "未知设备")
+                )
+            )
+        )
         .select_from(AppUserSession)
         .where(
             AppUserSession.app_user_id == user_id,
@@ -192,7 +198,18 @@ async def list_app_users(
     if users:
         now = datetime.now(UTC)
         count_result = await db.execute(
-            select(AppUserSession.app_user_id, func.count())
+            select(
+                AppUserSession.app_user_id,
+                func.count(
+                    func.distinct(
+                        func.coalesce(
+                            AppUserSession.device_name,
+                            AppUserSession.user_agent,
+                            "未知设备",
+                        )
+                    )
+                ),
+            )
             .where(
                 AppUserSession.app_user_id.in_([user.id for user in users]),
                 AppUserSession.revoked_at.is_(None),
@@ -421,10 +438,24 @@ async def get_app_user_detail(
 
     session_rows = await db.execute(
         select(AppUserSession)
-        .where(AppUserSession.app_user_id == user.id)
-        .order_by(AppUserSession.created_at.desc())
-        .limit(5)
+        .where(
+            AppUserSession.app_user_id == user.id,
+            AppUserSession.revoked_at.is_(None),
+            AppUserSession.expires_at > datetime.now(UTC),
+        )
+        .order_by(AppUserSession.last_seen_at.desc())
+        .limit(50)
     )
+    sessions: list[AppUserSession] = []
+    seen_devices: set[str] = set()
+    for session in session_rows.scalars():
+        device_key = session.device_name or session.user_agent or str(session.id)
+        if device_key in seen_devices:
+            continue
+        seen_devices.add(device_key)
+        sessions.append(session)
+        if len(sessions) == 5:
+            break
     feedback_rows = await db.execute(
         select(AppFeedback)
         .where(AppFeedback.app_user_id == user.id)
@@ -481,9 +512,7 @@ async def get_app_user_detail(
             else None
         ),
         stats=stats,
-        recent_sessions=[
-            AppUserSessionItem.model_validate(item) for item in session_rows.scalars()
-        ],
+        recent_sessions=[AppUserSessionItem.model_validate(item) for item in sessions],
         recent_feedback=[
             AppUserFeedbackItem.model_validate(item) for item in feedback_rows.scalars()
         ],

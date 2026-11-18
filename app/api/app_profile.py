@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,8 +11,9 @@ from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.api.app_schemas import AppUserOut
 from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
-from app.services.avatars import avatar_path, avatar_url_for, save_avatar
+from app.services.avatars import avatar_signed_url, avatar_url_for, save_avatar
 from app.services.reminders import recompute_user_reminders, resolve_timezone
+from app.services.storage_settings import get_storage_settings
 
 router = APIRouter(prefix="/app", tags=["app-profile"])
 
@@ -330,7 +331,8 @@ async def upload_avatar(
     db: Annotated[AsyncSession, Depends(get_session)],
     file: Annotated[UploadFile, File()],
 ) -> AppMeOut:
-    await save_avatar(auth.user.id, file)
+    config = await get_storage_settings(db)
+    await save_avatar(config, auth.user.id, file)
     auth.user.avatar_url = avatar_url_for(auth.user.id)
     await db.commit()
     return await load_me(db, auth.user)
@@ -340,24 +342,20 @@ async def upload_avatar(
 async def get_avatar(
     user_id: UUID,
     db: Annotated[AsyncSession, Depends(get_session)],
-) -> FileResponse:
-    """头像对已登录用户可见，但图片组件不便带 token，因此按 UUID + 版本号公开读取。"""
+) -> RedirectResponse:
+    """头像走短时签名地址；图片组件无需携带 token，但链接会过期。"""
     user = await db.get(AppUser, user_id)
     if user is None or not user.avatar_url:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
-    path = avatar_path(user_id)
-    if path is None:
+    config = await get_storage_settings(db)
+    signed_url = await avatar_signed_url(config, user_id)
+    if signed_url is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
-    media_type = {
-        ".jpg": "image/jpeg",
-        ".png": "image/png",
-        ".webp": "image/webp",
-    }.get(path.suffix, "application/octet-stream")
-    return FileResponse(
-        path,
-        media_type=media_type,
+    return RedirectResponse(
+        signed_url,
+        status_code=status.HTTP_307_TEMPORARY_REDIRECT,
         headers={
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "public, max-age=604800",
+            "Cache-Control": "private, max-age=60",
         },
     )

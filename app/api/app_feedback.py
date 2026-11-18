@@ -2,17 +2,22 @@ from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog import get_logger
 
 from app.api.app_dependencies import AppAuth, get_current_app_auth
-from app.core.db import get_session
+from app.core.db import SessionLocal, get_session
 from app.core.redis import redis
+from app.models.app_user import AppUser
 from app.models.feedback import AppFeedback
+from app.services.email import EmailError, send_feedback_notification
+from app.services.settings import get_email_settings
 
 router = APIRouter(prefix="/app", tags=["app-feedback"])
+logger = get_logger(__name__)
 
 FeedbackCategory = Literal["bug", "idea", "other"]
 DAILY_LIMIT = 5
@@ -82,6 +87,7 @@ async def submit_feedback(
     payload: FeedbackCreateRequest,
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
+    background_tasks: BackgroundTasks,
 ) -> AppFeedback:
     await _consume_daily_quota(auth.user.id, datetime.now(UTC).date())
     feedback = AppFeedback(
@@ -96,7 +102,46 @@ async def submit_feedback(
     db.add(feedback)
     await db.commit()
     await db.refresh(feedback)
+    background_tasks.add_task(_notify_feedback, feedback.id)
     return feedback
+
+
+async def _notify_feedback(feedback_id: UUID) -> None:
+    async with SessionLocal() as db:
+        feedback = await db.get(AppFeedback, feedback_id)
+        if feedback is None:
+            return
+        user = await db.get(AppUser, feedback.app_user_id)
+        if user is None:
+            return
+        try:
+            config = await get_email_settings(db)
+            recipient = config.feedback_recipient
+            if not recipient:
+                return
+            label = user.display_name or "Anchor 用户"
+            if user.phone:
+                label = f"{label}（{user.phone}）"
+            elif user.email:
+                label = f"{label}（{user.email}）"
+            await send_feedback_notification(
+                config,
+                to=recipient,
+                feedback_id=feedback.id,
+                user_label=label,
+                category=feedback.category,
+                content=feedback.content,
+                contact=feedback.contact,
+                page=feedback.page,
+                app_version=feedback.app_version,
+                platform=feedback.platform,
+            )
+        except EmailError as exc:
+            logger.warning(
+                "意见反馈通知邮件发送失败",
+                feedback_id=str(feedback.id),
+                error=str(exc)[:300],
+            )
 
 
 @router.get("/feedback", response_model=FeedbackList)

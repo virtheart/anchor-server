@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.app_dependencies import AppAuth, get_current_app_auth
-from app.core.config import settings
 from app.core.db import get_session
 from app.core.redis import redis
 from app.models.assistant import AssistantUsage
@@ -151,9 +150,7 @@ async def _record_usage(
             app_user_id=user_id,
             kind=kind,
             source=source,
-            model=usage.model if usage and usage.model else (
-                settings.deepseek_model if source == "deepseek" else None
-            ),
+            model=usage.model if usage and usage.model else None,
             prompt_tokens=usage.prompt_tokens if usage else None,
             completion_tokens=usage.completion_tokens if usage else None,
             duration_ms=int((perf_counter() - started) * 1000),

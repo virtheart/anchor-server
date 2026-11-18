@@ -73,9 +73,19 @@ async def list_sessions(
                 AppUserSession.expires_at > now,
             )
             .order_by(AppUserSession.last_seen_at.desc())
-            .limit(50)
+            .limit(100)
         )
     ).all()
+    sessions: list[AppUserSession] = []
+    seen_devices: set[str] = set()
+    for row in rows:
+        device_key = row.device_name or row.user_agent or str(row.id)
+        if device_key in seen_devices:
+            continue
+        seen_devices.add(device_key)
+        sessions.append(row)
+        if len(sessions) == 50:
+            break
     return SessionListOut(
         items=[
             SessionOut(
@@ -87,7 +97,7 @@ async def list_sessions(
                 expires_at=row.expires_at,
                 current=row.id == auth.session.id,
             )
-            for row in rows
+            for row in sessions
         ]
     )
 
@@ -106,8 +116,20 @@ async def revoke_session(
     )
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="登录设备不存在")
+    now = datetime.now(UTC)
     if target.revoked_at is None:
-        target.revoked_at = datetime.now(UTC)
+        if target.device_name:
+            await db.execute(
+                update(AppUserSession)
+                .where(
+                    AppUserSession.app_user_id == auth.user.id,
+                    AppUserSession.device_name == target.device_name,
+                    AppUserSession.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
+        else:
+            target.revoked_at = now
         await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

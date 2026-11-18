@@ -148,3 +148,29 @@ async def test_feedback_isolated_between_users(
     listing = await client.get("/api/app/feedback", headers=second.headers)
     assert listing.status_code == 200
     assert listing.json()["total"] == 0
+
+
+async def test_feedback_notifies_configured_recipient(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[FeedbackUser]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = await make_user()
+    sent: list[dict[str, object]] = []
+
+    async def fake_notify(config, **kwargs) -> None:
+        sent.append({"config": config, **kwargs})
+
+    monkeypatch.setattr("app.api.app_feedback.send_feedback_notification", fake_notify)
+
+    response = await client.post(
+        "/api/app/feedback",
+        headers=user.headers,
+        json={"category": "bug", "content": "通知邮件应该发送到配置的邮箱"},
+    )
+    assert response.status_code == 201, response.text
+    assert len(sent) == 1
+    assert sent[0]["to"] == "chenchun@virtheart.com"
+    assert sent[0]["category"] == "bug"
+    assert sent[0]["content"] == "通知邮件应该发送到配置的邮箱"
+
