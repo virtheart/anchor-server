@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     app_name: str = "Anchor API"
     app_version: str = "0.1.0"
     api_prefix: str = "/api"
-    public_base_url: str = "https://todo.virtheart.com"
+    public_base_url: str = "https://hostbox.virtheart.com"
     app_secret_key: SecretStr = Field(min_length=32)
 
     admin_session_cookie_name: str = "anchor_admin_session"
@@ -85,12 +85,12 @@ class Settings(BaseSettings):
             "http://127.0.0.1:3000",
             "http://localhost:7101",
             "http://127.0.0.1:7101",
-            "https://todo.virtheart.com",
+            "https://hostbox.virtheart.com",
         ]
     )
     trusted_hosts: list[str] = Field(
         default_factory=lambda: [
-            "todo.virtheart.com",
+            "hostbox.virtheart.com",
             "localhost",
             "127.0.0.1",
             "testserver",

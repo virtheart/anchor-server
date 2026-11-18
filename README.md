@@ -51,7 +51,7 @@ uv run python -m app.worker
 
 ## 域名与代理
 
-公开访问统一走 `https://todo.virtheart.com`：
+公开访问统一走 `https://hostbox.virtheart.com`：
 
 | 路径 | 目标 |
 |---|---|
