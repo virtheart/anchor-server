@@ -13,6 +13,7 @@ from app.core.security import (
 )
 from app.models.admin import AdminSession, AdminUser
 from app.services.audit import record_audit
+from app.services.backups import run_backup
 from app.services.email import EmailError, send_test_email
 from app.services.settings import EmailSettingsUpdate, get_email_settings, save_email_settings
 
@@ -156,6 +157,12 @@ async def send_test(args: argparse.Namespace) -> int:
     return 0
 
 
+async def run_backup_command(args: argparse.Namespace) -> int:
+    ok, message = await run_backup()
+    print(message)
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="anchor-admin", description="Anchor 后台运维命令")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -189,6 +196,9 @@ def build_parser() -> argparse.ArgumentParser:
     test = sub.add_parser("send-test-email", help="按当前配置发送测试邮件")
     test.add_argument("--to", required=True)
     test.set_defaults(func=send_test)
+
+    backup = sub.add_parser("backup", help="执行一次数据库备份（容器内 pg_dump 或运维脚本）")
+    backup.set_defaults(func=run_backup_command)
 
     return parser
 
