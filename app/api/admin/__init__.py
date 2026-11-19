@@ -21,6 +21,7 @@ from app.api.admin import (
     sms_settings,
     storage_settings,
     system_ops,
+    wechat_settings,
 )
 
 router = APIRouter(prefix="/admin")
@@ -35,6 +36,7 @@ router.include_router(assistant_settings.router)
 router.include_router(oauth_settings.router)
 router.include_router(alipay_settings.router)
 router.include_router(douyin_settings.router)
+router.include_router(wechat_settings.router)
 router.include_router(push_settings.router)
 router.include_router(push.router)
 router.include_router(app_users.router)

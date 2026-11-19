@@ -42,6 +42,16 @@ from app.services.oauth_tickets import (
     read_ticket,
 )
 from app.services.otp import OtpError, OtpTargetError, normalize_otp_target, verify_code
+from app.services.wechat_oauth import (
+    WeChatIdentity,
+    WeChatOAuthError,
+    WeChatOAuthRejected,
+    WeChatOAuthUnavailable,
+)
+from app.services.wechat_oauth import (
+    fetch_identity as fetch_wechat_identity,
+)
+from app.services.wechat_settings import get_wechat_settings
 from app.services.xiaomi_oauth import (
     XiaomiIdentity,
     XiaomiOAuthError,
@@ -53,9 +63,9 @@ from app.services.xiaomi_oauth import (
 
 router = APIRouter(prefix="/auth/oauth", tags=["app-oauth"])
 
-_PROVIDER_LABELS = {"alipay": "支付宝", "douyin": "抖音"}
+_PROVIDER_LABELS = {"alipay": "支付宝", "douyin": "抖音", "wechat": "微信"}
 
-ProviderIdentity = AlipayIdentity | DouyinIdentity
+ProviderIdentity = AlipayIdentity | DouyinIdentity | WeChatIdentity
 
 
 class XiaomiOneClickRequest(BaseModel):
@@ -78,12 +88,24 @@ class DouyinConfigResponse(BaseModel):
     client_key: str
 
 
+class WeChatConfigResponse(BaseModel):
+    """客户端注册 SDK 需要的公开参数；AppSecret 永不下发。"""
+
+    app_id: str
+    universal_link: str
+
+
 class AlipayLoginRequest(BaseModel):
     auth_code: str = Field(min_length=8, max_length=4096)
     device_name: str | None = Field(default=None, max_length=120)
 
 
 class DouyinLoginRequest(BaseModel):
+    auth_code: str = Field(min_length=8, max_length=4096)
+    device_name: str | None = Field(default=None, max_length=120)
+
+
+class WeChatLoginRequest(BaseModel):
     auth_code: str = Field(min_length=8, max_length=4096)
     device_name: str | None = Field(default=None, max_length=120)
 
@@ -106,6 +128,11 @@ class DouyinRegisterRequest(BaseModel):
     device_name: str | None = Field(default=None, max_length=120)
 
 
+class WeChatRegisterRequest(BaseModel):
+    ticket: str = Field(min_length=20, max_length=200)
+    device_name: str | None = Field(default=None, max_length=120)
+
+
 class AlipayBindRequest(BaseModel):
     ticket: str = Field(min_length=20, max_length=200)
     channel: Literal["phone", "email"]
@@ -122,6 +149,14 @@ class DouyinBindRequest(BaseModel):
     device_name: str | None = Field(default=None, max_length=120)
 
 
+class WeChatBindRequest(BaseModel):
+    ticket: str = Field(min_length=20, max_length=200)
+    channel: Literal["phone", "email"]
+    target: str = Field(min_length=3, max_length=320)
+    code: str = Field(pattern=r"^\d{6}$")
+    device_name: str | None = Field(default=None, max_length=120)
+
+
 @router.get("/providers", response_model=OAuthProvidersResponse)
 async def oauth_providers(
     db: Annotated[AsyncSession, Depends(get_session)],
@@ -129,10 +164,12 @@ async def oauth_providers(
     xiaomi = await get_xiaomi_settings(db)
     alipay = await get_alipay_settings(db)
     douyin = await get_douyin_settings(db)
+    wechat = await get_wechat_settings(db)
     return OAuthProvidersResponse(
         xiaomi=xiaomi.configured,
         alipay=alipay.configured,
         douyin=douyin.configured,
+        wechat=wechat.configured,
     )
 
 
@@ -277,6 +314,79 @@ async def douyin_bind(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> TokenResponse:
     return await _bind_with_ticket(db, request, payload, provider="douyin")
+
+
+@router.get("/wechat/config", response_model=WeChatConfigResponse)
+async def wechat_config(
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> WeChatConfigResponse:
+    config = await get_wechat_settings(db)
+    if not config.configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="微信登录尚未启用或未完成配置",
+        )
+    return WeChatConfigResponse(
+        app_id=config.app_id,
+        universal_link=config.universal_link,
+    )
+
+
+@router.post("/wechat/login", response_model=OAuthLoginResponse)
+async def wechat_login(
+    payload: WeChatLoginRequest,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> OAuthLoginResponse:
+    config = await get_wechat_settings(db)
+    if not config.configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="微信登录尚未启用或未完成配置",
+        )
+
+    try:
+        identity = await fetch_wechat_identity(config, code=payload.auth_code)
+    except WeChatOAuthUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except WeChatOAuthRejected as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except WeChatOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return await _login_with_identity(
+        db,
+        request,
+        provider="wechat",
+        identity=identity,
+        device_name=payload.device_name,
+    )
+
+
+@router.post("/wechat/register", response_model=TokenResponse)
+async def wechat_register(
+    payload: WeChatRegisterRequest,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> TokenResponse:
+    return await _register_with_ticket(
+        db,
+        request,
+        payload.ticket,
+        payload.device_name,
+        provider="wechat",
+    )
+
+
+@router.post("/wechat/bind", response_model=TokenResponse)
+async def wechat_bind(
+    payload: WeChatBindRequest,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> TokenResponse:
+    return await _bind_with_ticket(db, request, payload, provider="wechat")
 
 
 @router.post("/xiaomi/one-click", response_model=TokenResponse)
@@ -437,7 +547,7 @@ async def _register_with_ticket(
 async def _bind_with_ticket(
     db: AsyncSession,
     request: Request,
-    payload: AlipayBindRequest | DouyinBindRequest,
+    payload: AlipayBindRequest | DouyinBindRequest | WeChatBindRequest,
     *,
     provider: str,
 ) -> TokenResponse:

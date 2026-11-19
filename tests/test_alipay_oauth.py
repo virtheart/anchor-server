@@ -26,6 +26,7 @@ from app.services.alipay_settings import AlipayOAuthSettings
 from app.services.douyin_settings import DouyinOAuthSettings
 from app.services.oauth_settings import XiaomiOAuthSettings
 from app.services.oauth_tickets import OAuthTicketInvalid, PendingOAuthAccount
+from app.services.wechat_settings import WeChatOAuthSettings
 
 PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 PRIVATE_PEM = PRIVATE_KEY.private_bytes(
@@ -691,9 +692,13 @@ async def test_providers_reports_configured_channels(
     async def douyin(session: Any) -> DouyinOAuthSettings:
         return DouyinOAuthSettings()
 
+    async def wechat(session: Any) -> WeChatOAuthSettings:
+        return WeChatOAuthSettings()
+
     monkeypatch.setattr(app_oauth, "get_alipay_settings", alipay)
     monkeypatch.setattr(app_oauth, "get_xiaomi_settings", xiaomi)
     monkeypatch.setattr(app_oauth, "get_douyin_settings", douyin)
+    monkeypatch.setattr(app_oauth, "get_wechat_settings", wechat)
 
     response = await api_client.get("/api/auth/oauth/providers")
 
