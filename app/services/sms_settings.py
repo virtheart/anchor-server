@@ -12,16 +12,81 @@ from app.models.settings import AppSetting
 
 SMS_GROUP = "sms"
 SMS_KEY_PREFIX = "sms.aliyun."
+SMS_TEMPLATES_KEY = f"{SMS_KEY_PREFIX}templates"
+# 0.0.5 之前只有一个验证码模板，升级后读出来当作登录模板兜底。
+LEGACY_TEMPLATE_CODE_KEY = f"{SMS_KEY_PREFIX}template_code"
+LEGACY_TEMPLATE_PARAM_KEY = f"{SMS_KEY_PREFIX}template_param_name"
 
 SMS_FIELD_KEYS: dict[str, str] = {
     "enabled": f"{SMS_KEY_PREFIX}enabled",
     "endpoint": f"{SMS_KEY_PREFIX}endpoint",
     "access_key_id": f"{SMS_KEY_PREFIX}access_key_id",
     "sign_name": f"{SMS_KEY_PREFIX}sign_name",
-    "template_code": f"{SMS_KEY_PREFIX}template_code",
-    "template_param_name": f"{SMS_KEY_PREFIX}template_param_name",
 }
 SMS_SECRET_KEY = f"{SMS_KEY_PREFIX}access_key_secret"
+
+
+class SmsTemplateDef(BaseModel):
+    """一个业务场景对应的阿里云短信模板。
+
+    `variables` 是模板内容里出现的 `${变量}`，发送时必须全部给到，否则阿里云
+    会直接拒发；放在这里一处维护，接口、后台和发送逻辑共用。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    key: str
+    label: str
+    description: str
+    default_code: str
+    variables: tuple[str, ...]
+
+
+SMS_TEMPLATE_DEFS: tuple[SmsTemplateDef, ...] = (
+    SmsTemplateDef(
+        key="login",
+        label="登录 / 身份验证",
+        description="手机号验证码登录、绑定手机号时下发",
+        default_code="SMS_477420019",
+        variables=("code",),
+    ),
+    SmsTemplateDef(
+        key="reset",
+        label="修改 / 重置密码",
+        description="忘记密码、找回账号时下发",
+        default_code="SMS_477360021",
+        variables=("code",),
+    ),
+    SmsTemplateDef(
+        key="membership_activated",
+        label="会员开通通知",
+        description="人工开通或兑换码开通 Pro 后下发",
+        default_code="SMS_512671716",
+        variables=("planName", "endTime"),
+    ),
+    SmsTemplateDef(
+        key="membership_expiring",
+        label="会员到期提醒",
+        description="会员到期前 3 天自动下发",
+        default_code="SMS_512561708",
+        variables=("planName", "endTime", "daysLeft"),
+    ),
+    SmsTemplateDef(
+        key="refund",
+        label="退款完成通知",
+        description="订单退款完成后下发",
+        default_code="SMS_512571753",
+        variables=("orderNo", "amount"),
+    ),
+)
+
+SMS_TEMPLATE_MAP: dict[str, SmsTemplateDef] = {
+    item.key: item for item in SMS_TEMPLATE_DEFS
+}
+
+
+def default_template_codes() -> dict[str, str]:
+    return {item.key: item.default_code for item in SMS_TEMPLATE_DEFS}
 
 
 class SmsSettings(BaseModel):
@@ -32,21 +97,15 @@ class SmsSettings(BaseModel):
     access_key_id: str = Field(default="", max_length=120)
     access_key_secret: str | None = Field(default=None, max_length=512)
     sign_name: str = Field(default="贵州云轻软网络科技", min_length=1, max_length=80)
-    template_code: str = Field(default="SMS_310290043", min_length=1, max_length=64)
-    template_param_name: str = Field(default="code", min_length=1, max_length=40)
+    templates: dict[str, str] = Field(default_factory=default_template_codes)
 
-    @field_validator("endpoint", "access_key_id", "sign_name", "template_code")
+    @field_validator("endpoint", "access_key_id", "sign_name")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("template_param_name")
-    @classmethod
-    def validate_param_name(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned or not cleaned.replace("_", "").isalnum() or cleaned[0].isdigit():
-            raise ValueError("模板变量名只能包含字母、数字和下划线，且不能以数字开头")
-        return cleaned
+    def template_code(self, key: str) -> str:
+        return (self.templates.get(key) or "").strip()
 
 
 class SmsSettingsUpdate(BaseModel):
@@ -57,22 +116,36 @@ class SmsSettingsUpdate(BaseModel):
     access_key_id: str = Field(max_length=120)
     access_key_secret: str | None = Field(default=None, max_length=512)
     sign_name: str = Field(min_length=1, max_length=80)
-    template_code: str = Field(min_length=1, max_length=64)
-    template_param_name: str = Field(min_length=1, max_length=40)
+    templates: dict[str, str] = Field(default_factory=dict)
     clear_access_key_secret: bool = False
 
-    @field_validator("endpoint", "access_key_id", "sign_name", "template_code")
+    @field_validator("endpoint", "access_key_id", "sign_name")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("template_param_name")
+    @field_validator("templates")
     @classmethod
-    def validate_param_name(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned or not cleaned.replace("_", "").isalnum() or cleaned[0].isdigit():
-            raise ValueError("模板变量名只能包含字母、数字和下划线，且不能以数字开头")
+    def validate_templates(cls, value: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for key, code in value.items():
+            if key not in SMS_TEMPLATE_MAP:
+                raise ValueError(f"未知的短信模板：{key}")
+            text = (code or "").strip()
+            # 留空表示该场景暂未申请到模板，发送时会给出明确报错。
+            if text and (len(text) > 64 or not text.replace("_", "").isalnum()):
+                raise ValueError(f"{SMS_TEMPLATE_MAP[key].label} 的模板 CODE 格式不正确")
+            cleaned[key] = text
         return cleaned
+
+
+class SmsTemplateView(BaseModel):
+    key: str
+    label: str
+    description: str
+    code: str
+    variables: list[str]
+    default_code: str
 
 
 class SmsSettingsView(BaseModel):
@@ -80,8 +153,7 @@ class SmsSettingsView(BaseModel):
     endpoint: str
     access_key_id: str
     sign_name: str
-    template_code: str
-    template_param_name: str
+    templates: list[SmsTemplateView]
     secret_set: bool
     updated_at: datetime | None
 
@@ -89,6 +161,23 @@ class SmsSettingsView(BaseModel):
 async def _load_rows(session: AsyncSession) -> dict[str, AppSetting]:
     result = await session.execute(select(AppSetting).where(AppSetting.group_name == SMS_GROUP))
     return {row.key: row for row in result.scalars()}
+
+
+def _templates_from_rows(rows: dict[str, AppSetting]) -> dict[str, str]:
+    # 默认值就是已申请下来的真实模板，老部署升级后不需要重新填一遍。
+    codes = default_template_codes()
+
+    legacy = rows.get(LEGACY_TEMPLATE_CODE_KEY)
+    if legacy is not None and isinstance(legacy.value, str) and legacy.value.strip():
+        codes["login"] = legacy.value.strip()
+
+    stored = rows.get(SMS_TEMPLATES_KEY)
+    if stored is not None and isinstance(stored.value, dict):
+        for key, code in stored.value.items():
+            if key in SMS_TEMPLATE_MAP and isinstance(code, str):
+                # 后台显式清空表示该场景暂不发送，不能再回落到默认值。
+                codes[key] = code.strip()
+    return codes
 
 
 async def get_sms_settings(session: AsyncSession) -> SmsSettings:
@@ -101,6 +190,7 @@ async def get_sms_settings(session: AsyncSession) -> SmsSettings:
     secret_row = rows.get(SMS_SECRET_KEY)
     if secret_row is not None and secret_row.secret_ciphertext:
         data["access_key_secret"] = decrypt_secret(secret_row.secret_ciphertext)
+    data["templates"] = _templates_from_rows(rows)
     return SmsSettings(**data)
 
 
@@ -110,8 +200,17 @@ def _to_view(config: SmsSettings, updated_at: datetime | None) -> SmsSettingsVie
         endpoint=config.endpoint,
         access_key_id=config.access_key_id,
         sign_name=config.sign_name,
-        template_code=config.template_code,
-        template_param_name=config.template_param_name,
+        templates=[
+            SmsTemplateView(
+                key=item.key,
+                label=item.label,
+                description=item.description,
+                code=config.template_code(item.key),
+                variables=list(item.variables),
+                default_code=item.default_code,
+            )
+            for item in SMS_TEMPLATE_DEFS
+        ],
         secret_set=bool(config.access_key_secret),
         updated_at=updated_at,
     )
@@ -166,8 +265,13 @@ async def save_sms_settings(
     updated_by: UUID | None,
 ) -> tuple[SmsSettingsView, SmsSettingsView]:
     before = await get_sms_settings_view(session)
+    current = await get_sms_settings(session)
+    # 只覆盖提交上来的模板，没提交的保持原值，避免旧客户端保存时清空新模板。
+    templates = dict(current.templates)
+    templates.update(update.templates)
     validated = SmsSettings(
-        **update.model_dump(exclude={"access_key_secret", "clear_access_key_secret"})
+        **update.model_dump(exclude={"access_key_secret", "clear_access_key_secret", "templates"}),
+        templates=templates,
     )
 
     for field, key in SMS_FIELD_KEYS.items():
@@ -179,6 +283,15 @@ async def save_sms_settings(
             is_secret=False,
             updated_by=updated_by,
         )
+
+    await _upsert(
+        session,
+        key=SMS_TEMPLATES_KEY,
+        value=validated.templates,
+        secret_ciphertext=None,
+        is_secret=False,
+        updated_by=updated_by,
+    )
 
     if update.clear_access_key_secret:
         await _upsert(

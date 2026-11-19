@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from typing import Annotated, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,7 +22,7 @@ from app.services import membership as membership_service
 from app.services.account_push import push_account
 from app.services.audit import record_audit
 from app.services.membership import MembershipError
-from app.services.notifications import emit_notification, publish_notifications
+from app.services.membership_notify import notify_membership_activated
 
 router = APIRouter(prefix="/membership", tags=["admin-membership"])
 
@@ -341,27 +341,14 @@ async def grant_membership(
         user_agent=get_user_agent(request),
     )
     await db.commit()
-    # 会员落库后再推：先给通知中心留一条记录（同时走个推），再推实时账号状态，
-    # 让一直开着 App 的用户立刻看到 Pro 生效，而不必等下次冷启动。
-    notification = await emit_notification(
+    # 会员落库后再推：站内通知 + 短信 + 邮件（绑定手机号 / 邮箱），
+    # 再推实时账号状态，让一直开着 App 的用户立刻看到 Pro 生效。
+    await notify_membership_activated(
         db,
-        app_user_id=payload.app_user_id,
-        kind="membership",
-        title="Pro 会员已开通",
-        body=(
-            f"你的 Pro 会员已生效，本次 {payload.duration_days} 天，"
-            f"有效期至 {membership.expires_at.astimezone(UTC):%Y-%m-%d}。"
-        ),
-        dedupe_key=f"membership:{uuid4().hex}",
-        data={
-            "plan": membership.plan,
-            "duration_days": payload.duration_days,
-            "expires_at": membership.expires_at.isoformat(),
-        },
+        user_id=payload.app_user_id,
+        duration_days=payload.duration_days,
+        expires_at=membership.expires_at,
     )
-    if notification is not None:
-        await db.commit()
-        await publish_notifications(db, [notification])
     await push_account(db, payload.app_user_id, reason="membership_grant")
     return GrantOut(
         app_user_id=payload.app_user_id,

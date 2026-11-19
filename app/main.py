@@ -15,6 +15,7 @@ from app.core.rate_limit import RateLimitMiddleware
 from app.core.redis import redis
 from app.services.alerts import run_alert_scheduler
 from app.services.assistant_settings import ensure_assistant_settings_seeded
+from app.services.membership_notify import run_membership_expiry_scheduler
 from app.services.reminders import run_reminder_scheduler
 from app.services.storage_settings import ensure_storage_settings_seeded
 
@@ -45,11 +46,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         else None
     )
     alerts = asyncio.create_task(run_alert_scheduler(stop_event))
+    expiry = (
+        asyncio.create_task(run_membership_expiry_scheduler(stop_event))
+        if settings.membership_expiry_worker_enabled
+        else None
+    )
     try:
         yield
     finally:
         stop_event.set()
         await alerts
+        if expiry is not None:
+            await expiry
         if worker is not None:
             await worker
         await redis.aclose()

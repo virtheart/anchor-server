@@ -274,3 +274,144 @@ async def send_verification_code_email(
     outbox.locked_by = None
     await session.flush()
     return outbox
+
+
+async def send_membership_activated_email(
+    session: AsyncSession,
+    config: EmailSettings,
+    *,
+    to: str,
+    plan_name: str,
+    expires_at: datetime,
+    duration_days: int,
+) -> EmailOutbox:
+    """会员开通回执：与短信模板 SMS_512671716 对齐的邮件版。"""
+    end_text = expires_at.astimezone(UTC).strftime("%Y-%m-%d")
+    subject = f"Anchor {plan_name} 会员已开通"
+    text_body = (
+        f"你的 {plan_name} 会员已生效，本次开通 {duration_days} 天。\n"
+        f"有效期至 {end_text}。\n\n"
+        "到期后将自动恢复免费版，已创建的任务不会被删除。\n"
+    )
+    html_body = (
+        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',sans-serif;'
+        'max-width:560px;margin:0 auto;padding:24px;color:#16181d">'
+        f'<h2 style="margin:0 0 12px;font-size:20px">{escape(plan_name)} 会员已开通</h2>'
+        '<p style="margin:0 0 18px;color:#5f6470;line-height:1.6">'
+        f"你的会员已生效，本次开通 <strong>{duration_days}</strong> 天，"
+        f"有效期至 <strong>{end_text}</strong>。</p>"
+        '<p style="margin:0;color:#8a8f99;font-size:12px">'
+        "到期后将自动恢复免费版，已创建的任务不会被删除。</p>"
+        "</div>"
+    )
+    return await _deliver_account_email(
+        session,
+        config,
+        to=to,
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+        template_key="membership.activated",
+        template_data={
+            "plan_name": plan_name,
+            "expires_at": expires_at.isoformat(),
+            "duration_days": duration_days,
+        },
+    )
+
+
+async def send_membership_expiring_email(
+    session: AsyncSession,
+    config: EmailSettings,
+    *,
+    to: str,
+    plan_name: str,
+    expires_at: datetime,
+    days_left: int,
+) -> EmailOutbox:
+    """会员到期提醒：与短信模板 SMS_512561708 对齐。"""
+    end_text = expires_at.astimezone(UTC).strftime("%Y-%m-%d")
+    subject = f"Anchor {plan_name} 会员将在 {end_text} 到期"
+    text_body = (
+        f"你的 {plan_name} 会员将于 {end_text} 到期，剩余 {days_left} 天。\n\n"
+        "到期后将恢复免费版，续费后可继续使用 Pro 权益。\n"
+    )
+    html_body = (
+        '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',sans-serif;'
+        'max-width:560px;margin:0 auto;padding:24px;color:#16181d">'
+        f'<h2 style="margin:0 0 12px;font-size:20px">{escape(plan_name)} 会员即将到期</h2>'
+        '<p style="margin:0 0 18px;color:#5f6470;line-height:1.6">'
+        f"你的会员将于 <strong>{end_text}</strong> 到期，剩余 "
+        f"<strong>{days_left}</strong> 天。</p>"
+        '<p style="margin:0;color:#8a8f99;font-size:12px">'
+        "到期后将恢复免费版，续费后可继续使用 Pro 权益。</p>"
+        "</div>"
+    )
+    return await _deliver_account_email(
+        session,
+        config,
+        to=to,
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+        template_key="membership.expiring",
+        template_data={
+            "plan_name": plan_name,
+            "expires_at": expires_at.isoformat(),
+            "days_left": days_left,
+        },
+    )
+
+
+async def _deliver_account_email(
+    session: AsyncSession,
+    config: EmailSettings,
+    *,
+    to: str,
+    subject: str,
+    text_body: str,
+    html_body: str,
+    template_key: str,
+    template_data: dict[str, object],
+) -> EmailOutbox:
+    """账号类通知邮件：先落 outbox 再发，发件失败留痕便于补发。"""
+    now = datetime.now(UTC)
+    outbox = EmailOutbox(
+        to_addresses=[to],
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+        status="sending",
+        priority=5,
+        attempts=1,
+        locked_at=now,
+        locked_by="account-inline",
+        next_attempt_at=now,
+        template_key=template_key,
+        template_data=template_data,
+    )
+    session.add(outbox)
+    await session.flush()
+
+    try:
+        await send_email(
+            config,
+            to=[to],
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+        )
+    except EmailError as exc:
+        outbox.status = "failed"
+        outbox.last_error = str(exc)[:2000]
+        outbox.locked_at = None
+        outbox.locked_by = None
+        await session.flush()
+        raise
+
+    outbox.status = "sent"
+    outbox.sent_at = datetime.now(UTC)
+    outbox.locked_at = None
+    outbox.locked_by = None
+    await session.flush()
+    return outbox

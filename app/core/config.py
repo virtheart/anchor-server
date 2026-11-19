@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     reminder_poll_seconds: int = 20
     reminder_grace_seconds: int = 900
 
+    membership_expiry_worker_enabled: bool = True
+
     search_enabled: bool = True
     search_index_prefix: str = "anchor"
     search_timeout_seconds: float = 2.0

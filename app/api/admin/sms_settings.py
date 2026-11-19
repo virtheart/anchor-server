@@ -28,6 +28,7 @@ router = APIRouter(prefix="/settings", tags=["admin-settings"])
 
 class SmsTestRequest(BaseModel):
     to: str = Field(min_length=11, max_length=20)
+    template: str = Field(default="login", max_length=40)
 
 
 class SmsTestResponse(BaseModel):
@@ -96,7 +97,7 @@ async def send_sms_test(
 
     config = await get_sms_settings(db)
     try:
-        await send_test_sms(config, phone=phone)
+        await send_test_sms(config, phone=phone, template_key=payload.template)
     except SmsError as exc:
         await record_audit(
             db,
@@ -104,7 +105,7 @@ async def send_sms_test(
             action="settings.sms.test_failed",
             target_type="phone",
             target_id=phone,
-            after={"to": phone, "error": str(exc)[:500]},
+            after={"to": phone, "template": payload.template, "error": str(exc)[:500]},
             ip=get_client_ip(request),
             user_agent=get_user_agent(request),
         )
@@ -117,7 +118,7 @@ async def send_sms_test(
         action="settings.sms.test_sent",
         target_type="phone",
         target_id=phone,
-        after={"to": phone},
+        after={"to": phone, "template": payload.template},
         ip=get_client_ip(request),
         user_agent=get_user_agent(request),
     )

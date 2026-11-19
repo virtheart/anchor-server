@@ -118,13 +118,13 @@ def _resolve_delivery(
         if not user.phone:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="该账号未绑定手机号，请改用邮箱验证码",
+                detail="该账号未绑定手机号，收不到短信验证码，请改用邮箱验证码",
             )
         return "phone", user.phone
     if not user.email:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="该账号未绑定邮箱，请改用短信验证码",
+            detail="该账号未绑定邮箱，收不到邮件验证码，请改用短信验证码",
         )
     return "email", user.email
 
@@ -206,7 +206,10 @@ async def send_password_code(
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="无法向该账号发送验证码，请检查账号或切换验证方式",
+            detail=(
+                "暂无此账号，可能是通过微信 / 抖音 / 支付宝等第三方登录方式注册的。"
+                "请返回登录页用对应方式登录，再在「个人资料」里绑定手机号或邮箱。"
+            ),
         )
 
     otp_channel, target = _resolve_delivery(user, payload.channel, policy)
@@ -218,7 +221,12 @@ async def send_password_code(
 
     try:
         if otp_channel == "phone":
-            await send_sms_code(await get_sms_settings(db), phone=target, code=code)
+            await send_sms_code(
+                await get_sms_settings(db),
+                phone=target,
+                code=code,
+                template_key="reset",
+            )
         else:
             await send_verification_code_email(
                 db,
@@ -253,7 +261,8 @@ async def reset_password(
     user = await _find_user(db, lookup_channel, lookup_target)
     if user is None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="验证码已失效，请重新获取"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="暂无此账号，验证码已失效，请重新获取",
         )
     otp_channel, target = _resolve_delivery(user, payload.channel, policy)
 

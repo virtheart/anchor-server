@@ -14,6 +14,7 @@ from app.models.membership import MembershipRedemption, RedemptionCode
 from app.services import membership as membership_service
 from app.services.account_push import push_account
 from app.services.membership import MembershipError
+from app.services.membership_notify import notify_membership_activated
 
 router = APIRouter(prefix="/app/membership", tags=["app-membership"])
 
@@ -126,6 +127,13 @@ async def redeem(
     view = await _view(db, auth.user.id)
     # 兑换成功后同步推给该账号的其它在线设备（兑换发起端已经拿到响应体）。
     await push_account(db, auth.user.id, reason="membership_redeem")
+    # 站内通知 + 绑定手机号短信 + 绑定邮箱邮件：兑换页关掉后也留得下凭证。
+    await notify_membership_activated(
+        db,
+        user_id=auth.user.id,
+        duration_days=result.redemption.duration_days,
+        expires_at=result.redemption.expires_at,
+    )
     return RedeemOut(
         membership=view,
         granted_days=result.redemption.duration_days,
