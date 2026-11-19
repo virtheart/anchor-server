@@ -1,7 +1,8 @@
 from datetime import date as Date
+from datetime import datetime, timezone
 from time import perf_counter
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, model_validator
@@ -17,6 +18,31 @@ from app.services import membership as membership_service
 router = APIRouter(prefix="/app/assistant", tags=["app-assistant"])
 
 AssistantSource = Literal["deepseek", "heuristic"]
+
+# 《人工智能生成合成内容标识办法》要求的隐式标识：随模型结果返回生成主体与编号。
+AIGC_PRODUCER = "贵州云轻软网络科技有限公司"
+
+
+class AigcOut(BaseModel):
+    label: Literal["AIGC"] = "AIGC"
+    content_producer: str
+    produce_id: UUID
+    model: str | None = None
+    created_at: datetime
+
+
+def _aigc(
+    source: str, usage: assistant_service.LLMUsage
+) -> AigcOut | None:
+    if source != "deepseek":
+        return None
+    return AigcOut(
+        content_producer=AIGC_PRODUCER,
+        produce_id=uuid4(),
+        model=usage.model,
+        created_at=datetime.now(timezone.utc),
+    )
+
 
 
 class PlanRequest(BaseModel):
@@ -36,6 +62,7 @@ class PlanOut(BaseModel):
     summary: str
     source: AssistantSource
     blocks: list[PlanBlockOut]
+    aigc: AigcOut | None = None
 
 
 class ChatMessageIn(BaseModel):
@@ -61,6 +88,7 @@ class ChatOut(BaseModel):
     reply: str
     actions: list[ActionOut]
     source: AssistantSource
+    aigc: AigcOut | None = None
 
 
 class BreakdownRequest(BaseModel):
@@ -85,6 +113,7 @@ class BreakdownOut(BaseModel):
     summary: str
     steps: list[BreakdownStepOut]
     source: AssistantSource
+    aigc: AigcOut | None = None
 
 
 class BrainDumpRequest(BaseModel):
@@ -102,6 +131,7 @@ class DumpTaskOut(BaseModel):
 class BrainDumpOut(BaseModel):
     tasks: list[DumpTaskOut]
     source: AssistantSource
+    aigc: AigcOut | None = None
 
 
 class RebalanceMoveOut(BaseModel):
@@ -116,6 +146,7 @@ class RebalanceOut(BaseModel):
     summary: str
     moves: list[RebalanceMoveOut]
     source: AssistantSource
+    aigc: AigcOut | None = None
 
 
 async def _consume_quota(
@@ -192,6 +223,7 @@ async def create_plan(
             )
             for block in result.blocks
         ],
+        aigc=_aigc(result.source, usage),
     )
 
 
@@ -222,6 +254,7 @@ async def create_chat(
         reply=reply,
         actions=[ActionOut(**action) for action in actions],
         source=source,
+        aigc=_aigc(source, usage),
     )
 
 
@@ -262,6 +295,7 @@ async def create_breakdown(
         summary=summary,
         steps=[BreakdownStepOut(**step) for step in steps],
         source=source,
+        aigc=_aigc(source, usage),
     )
 
 
@@ -288,6 +322,7 @@ async def create_brain_dump(
     return BrainDumpOut(
         tasks=[DumpTaskOut(**task) for task in tasks],
         source=source,
+        aigc=_aigc(source, usage),
     )
 
 
@@ -314,4 +349,5 @@ async def create_rebalance(
         summary=summary,
         moves=[RebalanceMoveOut(**move) for move in moves],
         source=source,
+        aigc=_aigc(source, usage),
     )

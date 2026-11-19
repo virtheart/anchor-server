@@ -90,6 +90,7 @@ async def _create_task(
     priority: int,
     duration: int | None,
     day: str,
+    at: str | None = None,
 ) -> dict:
     payload: dict[str, object] = {
         "title": title,
@@ -98,6 +99,8 @@ async def _create_task(
     }
     if duration is not None:
         payload["duration_minutes"] = duration
+    if at is not None:
+        payload["scheduled_time"] = at
     response = await client.post("/api/app/tasks", headers=headers, json=payload)
     assert response.status_code == 201, response.text
     return response.json()
@@ -122,6 +125,7 @@ async def test_plan_falls_back_to_heuristic(
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["source"] == "heuristic"
+    assert data["aigc"] is None
     assert data["date"] == day
     assert [block["task_id"] for block in data["blocks"] if block["kind"] != "break"] == [
         deep["id"],
@@ -181,11 +185,88 @@ async def test_plan_uses_deepseek_and_sorts_blocks(
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["source"] == "deepseek"
+    assert data["aigc"]["label"] == "AIGC"
+    assert data["aigc"]["content_producer"] == "贵州云轻软网络科技有限公司"
     assert data["summary"] == "上午专注评审，下午收尾周报。"
     assert [block["start"] for block in data["blocks"]] == ["09:00", "12:00", "14:00"]
     assert data["blocks"][0]["title"] == "准备评审"
     assert data["blocks"][2]["title"] == "整理周报"
     assert data["blocks"][1]["title"] == "午休"
+
+
+async def test_plan_pins_tasks_that_already_have_time(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = await make_user()
+    day = date.today().isoformat()
+    fixed = await _create_task(
+        client, user.headers, title="客户电话", priority=2, duration=30, day=day, at="15:00"
+    )
+    loose = await _create_task(
+        client, user.headers, title="写周报", priority=3, duration=45, day=day
+    )
+    prompts: list[str] = []
+
+    async def _fake(_config, prompt, usage=None) -> object:
+        prompts.append(prompt)
+        return {
+            "summary": "固定安排不动，其余绕开。",
+            "blocks": [
+                {
+                    "task_id": fixed["id"],
+                    "start": "09:00",
+                    "duration_minutes": 30,
+                    "kind": "focus",
+                },
+                {
+                    "task_id": loose["id"],
+                    "start": "16:00",
+                    "duration_minutes": 45,
+                    "kind": "task",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(assistant_service, "_call_deepseek", _fake)
+
+    response = await client.post(
+        "/api/app/assistant/plan", headers=user.headers, json={"date": day}
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source"] == "deepseek"
+    by_task = {block["task_id"]: block for block in data["blocks"] if block["task_id"] is not None}
+    assert by_task[fixed["id"]]["start"] == "15:00"
+    assert by_task[loose["id"]]["start"] == "16:00"
+    assert '"scheduled_time": "15:00"' in prompts[0]
+
+
+async def test_plan_heuristic_keeps_fixed_time_and_fills_gaps(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+) -> None:
+    user = await make_user()
+    day = date.today().isoformat()
+    fixed = await _create_task(
+        client, user.headers, title="客户电话", priority=2, duration=60, day=day, at="14:00"
+    )
+    high = await _create_task(
+        client, user.headers, title="写方案", priority=1, duration=60, day=day
+    )
+
+    response = await client.post(
+        "/api/app/assistant/plan", headers=user.headers, json={"date": day}
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["source"] == "heuristic"
+    blocks = [block for block in data["blocks"] if block["task_id"] is not None]
+    assert [block["task_id"] for block in blocks] == [high["id"], fixed["id"]]
+    assert blocks[0]["start"] == "09:00"
+    assert blocks[1]["start"] == "14:00"
+    assert blocks[1]["title"] == "客户电话"
 
 
 async def test_plan_drops_unknown_task_ids(
@@ -311,6 +392,7 @@ async def test_chat_validates_actions_and_records_usage(
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["source"] == "deepseek"
+    assert data["aigc"]["label"] == "AIGC"
     assert data["reply"].startswith("把周会准备")
     assert [action["type"] for action in data["actions"]] == [
         "move_task",
@@ -390,6 +472,7 @@ async def test_breakdown_uses_task_and_steps(
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["source"] == "deepseek"
+    assert data["aigc"]["label"] == "AIGC"
     assert data["task_id"] == task["id"]
     assert [step["title"] for step in data["steps"]] == [
         "梳理评审目标",
@@ -450,6 +533,7 @@ async def test_brain_dump_drops_unknown_project_and_date(
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["source"] == "deepseek"
+    assert data["aigc"]["label"] == "AIGC"
     assert [task["title"] for task in data["tasks"]] == ["给客户回电话", "整理报销"]
     assert data["tasks"][0]["project_id"] is None
     assert data["tasks"][0]["scheduled_time"] == "10:00"
@@ -487,6 +571,7 @@ async def test_rebalance_keeps_only_owned_moves(
     assert response.status_code == 200, response.text
     data = response.json()
     assert data["source"] == "deepseek"
+    assert data["aigc"]["label"] == "AIGC"
     assert len(data["moves"]) == 1
     assert data["moves"][0]["task_id"] == first["id"]
     assert data["moves"][0]["from_on"] == today.isoformat()

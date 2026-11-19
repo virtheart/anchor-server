@@ -98,6 +98,39 @@ def _ordered(tasks: list[Task]) -> list[Task]:
     )
 
 
+def _kind_of(task: Task) -> str:
+    return "focus" if task.priority <= 2 else "task"
+
+
+def _duration_for(task: Task, proposed: int | None = None) -> int:
+    duration = task.duration_minutes or proposed or (60 if task.priority <= 2 else 30)
+    return max(10, min(duration, 180))
+
+
+def _overlaps(start: int, end: int, other_start: int, other_end: int) -> bool:
+    return start < other_end and other_start < end
+
+
+def _first_free(
+    start_at: int, duration: int, limit: int, busy: list[tuple[int, int]]
+) -> int | None:
+    """从 [start_at] 起找第一个能放下 [duration] 且不碰 [busy] 的位置。"""
+    candidate = start_at
+    while candidate + duration <= limit:
+        conflict = next(
+            (
+                (begin, end)
+                for begin, end in busy
+                if candidate < end and begin < candidate + duration
+            ),
+            None,
+        )
+        if conflict is None:
+            return candidate
+        candidate = conflict[1] + BUFFER_MINUTES
+    return None
+
+
 def heuristic_plan(tasks: list[Task], start: time, end: time) -> PlanResult:
     if not tasks:
         return PlanResult(
@@ -107,50 +140,79 @@ def heuristic_plan(tasks: list[Task], start: time, end: time) -> PlanResult:
         )
 
     start_min, end_min = _minutes(start), _minutes(end)
-    cursor = start_min
-    lunch_done = False
+    fixed = sorted(
+        (task for task in tasks if task.scheduled_time is not None),
+        key=lambda task: (_minutes(task.scheduled_time), task.priority, task.position),
+    )
     blocks: list[PlanBlock] = []
-    unscheduled = 0
+    busy: list[tuple[int, int]] = []
 
-    for task in _ordered(tasks):
-        duration = task.duration_minutes or (60 if task.priority <= 2 else 30)
-        duration = max(10, min(duration, 120))
-        if (
-            not lunch_done
-            and start_min < LUNCH_START
-            and cursor <= LUNCH_START
-            and cursor + duration > LUNCH_START
-            and LUNCH_START + LUNCH_MINUTES <= end_min
-        ):
-            blocks.append(
-                PlanBlock(
-                    start=_clock(LUNCH_START),
-                    duration_minutes=LUNCH_MINUTES,
-                    kind="break",
-                    title="午休",
-                )
-            )
-            lunch_done = True
-            cursor = LUNCH_START + LUNCH_MINUTES
-        if cursor + duration > end_min:
-            unscheduled += 1
-            continue
+    # 用户自己定好时间的任务原样落位，作为当天时间轴的锚点。
+    for task in fixed:
+        begin = _minutes(task.scheduled_time)
+        span = _duration_for(task)
         blocks.append(
             PlanBlock(
-                start=_clock(cursor),
-                duration_minutes=duration,
-                kind="focus" if task.priority <= 2 else "task",
+                start=_clock(begin),
+                duration_minutes=span,
+                kind=_kind_of(task),
                 title=task.title,
                 task_id=task.id,
             )
         )
-        cursor += duration + BUFFER_MINUTES
+        busy.append((begin, begin + span))
 
-    summary = (
-        f"今天有 {len(tasks)} 个待办，按优先级排进 "
-        f"{start.strftime('%H:%M')}-{end.strftime('%H:%M')}。"
-        "先专注高优先级任务，再用碎片时间处理其余事项。"
+    lunch = (LUNCH_START, LUNCH_START + LUNCH_MINUTES)
+    lunch_free = (
+        start_min < LUNCH_START
+        and lunch[1] <= end_min
+        and not any(_overlaps(lunch[0], lunch[1], begin, finish) for begin, finish in busy)
     )
+    if lunch_free:
+        busy.append(lunch)
+
+    cursor = start_min
+    unscheduled = 0
+    filled_after_lunch = False
+    for task in _ordered([task for task in tasks if task.scheduled_time is None]):
+        span = _duration_for(task)
+        slot = _first_free(cursor, span, end_min, busy)
+        if slot is None:
+            unscheduled += 1
+            continue
+        blocks.append(
+            PlanBlock(
+                start=_clock(slot),
+                duration_minutes=span,
+                kind=_kind_of(task),
+                title=task.title,
+                task_id=task.id,
+            )
+        )
+        busy.append((slot, slot + span))
+        cursor = slot + span + BUFFER_MINUTES
+        if slot >= lunch[1]:
+            filled_after_lunch = True
+
+    if lunch_free and filled_after_lunch:
+        blocks.append(
+            PlanBlock(
+                start=_clock(LUNCH_START),
+                duration_minutes=LUNCH_MINUTES,
+                kind="break",
+                title="午休",
+            )
+        )
+    blocks.sort(key=lambda block: _minutes(block.start))
+
+    summary = f"今天有 {len(tasks)} 个待办。"
+    if fixed:
+        summary += f"其中 {len(fixed)} 个已按你设定的时间保留，其余任务排进空档。"
+    else:
+        summary += (
+            f"按优先级排进 {start.strftime('%H:%M')}-{end.strftime('%H:%M')}，"
+            "先专注高优先级任务，再用碎片时间处理其余事项。"
+        )
     if unscheduled:
         summary += f"有 {unscheduled} 个任务放不下，建议顺延到明天。"
     return PlanResult(summary=summary, blocks=blocks, source="heuristic")
@@ -163,6 +225,10 @@ def _prompt(day: date, tasks: list[Task], start: time, end: time) -> str:
             "title": task.title,
             "priority": task.priority,
             "duration_minutes": task.duration_minutes,
+            "scheduled_time": (
+                task.scheduled_time.strftime("%H:%M") if task.scheduled_time else None
+            ),
+            "is_highlighted": task.is_highlighted,
             "project_id": str(task.project_id) if task.project_id else None,
         }
         for task in tasks
@@ -175,12 +241,16 @@ def _prompt(day: date, tasks: list[Task], start: time, end: time) -> str:
         f"待办任务：{json.dumps(items, ensure_ascii=False)}\n"
         "规则：\n"
         "1. 只能使用给定任务，task_id 必须原样来自列表，不得编造任务；每个任务最多出现一次。\n"
-        "2. 所有时间必须落在工作时间内；若跨越 12:00，安排一个 60 分钟的午休块"
-        "（kind=break，task_id=null）。\n"
-        "3. 优先级 1-2 的任务优先安排为 focus（45-90 分钟）；其余 kind=task"
+        "2. scheduled_time 不为 null 的任务是用户已定好时间的固定安排：start 必须与"
+        "该时间完全一致，时长优先用 duration_minutes；不得移动、拆分，也不能与其他块重叠。"
+        "它们就是时间轴上的锚点，其余任务要绕着它们排。\n"
+        "3. 没有 scheduled_time 的任务才由你按优先级安排，必须落在工作时间内，"
+        "且不得与固定安排重叠。若新安排跨越 12:00，安排一个 60 分钟的午休块"
+        "（kind=break，task_id=null），午休也不要压住固定安排。\n"
+        "4. 优先级 1-2 的任务优先安排为 focus（45-90 分钟）；其余 kind=task"
         "（20-45 分钟）；相邻块之间留 5-10 分钟缓冲。\n"
-        "4. 最多 10 个块；放不下的任务不要硬塞。\n"
-        "5. summary 用一句中文概括今天的节奏。\n"
+        "5. 最多 10 个块；放不下的任务不要硬塞。\n"
+        "6. summary 用一句中文概括今天的节奏，并说明已按原时间保留了哪些固定安排。\n"
         '只返回 JSON：{"summary": "...", "blocks": [{"task_id": "...", '
         '"start": "09:00", "duration_minutes": 60, "kind": "focus"}]}'
     )
@@ -197,7 +267,9 @@ def _parse_payload(
     by_id = {str(task.id): task for task in tasks}
     start_min, end_min = _minutes(start), _minutes(end)
     seen: set[str] = set()
-    blocks: list[PlanBlock] = []
+    fixed_blocks: list[PlanBlock] = []
+    flexible_blocks: list[PlanBlock] = []
+    break_blocks: list[PlanBlock] = []
 
     for raw in raw_blocks:
         if not isinstance(raw, dict):
@@ -205,18 +277,18 @@ def _parse_payload(
         kind = raw.get("kind")
         if kind not in {"focus", "task", "break"}:
             continue
-        start_value = _parse_clock(raw.get("start"))
-        duration = raw.get("duration_minutes")
-        if start_value is None or not isinstance(duration, int):
+        proposed_start = _parse_clock(raw.get("start"))
+        proposed_duration = raw.get("duration_minutes")
+        if proposed_start is None or not isinstance(proposed_duration, int):
             continue
-        duration = max(10, min(duration, 180))
-        if start_value < start_min or start_value + duration > end_min:
-            continue
+        proposed_duration = max(10, min(proposed_duration, 180))
         if kind == "break":
-            blocks.append(
+            if proposed_start < start_min or proposed_start + proposed_duration > end_min:
+                continue
+            break_blocks.append(
                 PlanBlock(
-                    start=_clock(start_value),
-                    duration_minutes=duration,
+                    start=_clock(proposed_start),
+                    duration_minutes=proposed_duration,
                     kind="break",
                     title="午休",
                 )
@@ -227,15 +299,75 @@ def _parse_payload(
         if task is None or str(task.id) in seen:
             continue
         seen.add(str(task.id))
-        blocks.append(
+        if task.scheduled_time is not None:
+            # 已定好时间的任务不接受模型改时间：钉回用户设定的时刻。
+            begin = _minutes(task.scheduled_time)
+            fixed_blocks.append(
+                PlanBlock(
+                    start=_clock(begin),
+                    duration_minutes=_duration_for(task, proposed_duration),
+                    kind=_kind_of(task),
+                    title=task.title,
+                    task_id=task.id,
+                )
+            )
+            continue
+        if proposed_start < start_min or proposed_start + proposed_duration > end_min:
+            continue
+        flexible_blocks.append(
             PlanBlock(
-                start=_clock(start_value),
-                duration_minutes=duration,
+                start=_clock(proposed_start),
+                duration_minutes=proposed_duration,
                 kind=kind,
                 title=task.title,
                 task_id=task.id,
             )
         )
+
+    if not fixed_blocks and not flexible_blocks and not break_blocks:
+        return None
+
+    # 模型漏掉的固定安排也要出现在计划里，不能因为没排就消失。
+    for task in tasks:
+        if task.scheduled_time is None or str(task.id) in seen:
+            continue
+        seen.add(str(task.id))
+        begin = _minutes(task.scheduled_time)
+        fixed_blocks.append(
+            PlanBlock(
+                start=_clock(begin),
+                duration_minutes=_duration_for(task),
+                kind=_kind_of(task),
+                title=task.title,
+                task_id=task.id,
+            )
+        )
+
+    blocks: list[PlanBlock] = []
+
+    def _fits(block: PlanBlock) -> bool:
+        begin = _minutes(block.start)
+        finish = begin + block.duration_minutes
+        return not any(
+            _overlaps(
+                begin,
+                finish,
+                _minutes(other.start),
+                _minutes(other.start) + other.duration_minutes,
+            )
+            for other in blocks
+        )
+
+    # 固定安排优先级最高，其余块撞上锚点就舍弃，避免把时间写成重叠。
+    for block in sorted(fixed_blocks, key=lambda item: _minutes(item.start)):
+        if _fits(block):
+            blocks.append(block)
+    for block in sorted(flexible_blocks, key=lambda item: _minutes(item.start)):
+        if _fits(block):
+            blocks.append(block)
+    for block in sorted(break_blocks, key=lambda item: _minutes(item.start)):
+        if _fits(block):
+            blocks.append(block)
 
     if not blocks:
         return None
@@ -286,9 +418,7 @@ async def _call_deepseek(
         "max_tokens": 900,
     }
     try:
-        async with httpx.AsyncClient(
-            timeout=config.timeout_seconds, trust_env=False
-        ) as client:
+        async with httpx.AsyncClient(timeout=config.timeout_seconds, trust_env=False) as client:
             response = await client.post(
                 url,
                 json=body,
@@ -755,9 +885,7 @@ async def brain_dump(
     db: AsyncSession, user_id: UUID, text: str, *, usage: LLMUsage | None = None
 ) -> tuple[list[dict[str, object]], str]:
     ctx = await load_context(db, user_id)
-    payload = await _call_deepseek(
-        await get_assistant_settings(db), _dump_prompt(text, ctx), usage
-    )
+    payload = await _call_deepseek(await get_assistant_settings(db), _dump_prompt(text, ctx), usage)
     tasks = _parse_dump_tasks(payload, ctx)
     if tasks:
         return tasks, "deepseek"
