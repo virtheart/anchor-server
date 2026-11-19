@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from app.core.config import settings
 from app.core.db import SessionLocal, engine
@@ -28,6 +28,36 @@ from app.services.sms_settings import (
 async def _dispose_db_engine() -> AsyncIterator[None]:
     yield
     await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+async def _restore_sms_settings() -> AsyncIterator[None]:
+    """保存/恢复整组短信配置。
+
+    后台保存接口会顺手写 enabled / access_key_id 这些字段，测试里用假值
+    提交会覆盖本机开发库里的真实配置，所以跑完要原样放回去。
+    """
+    async with SessionLocal() as db:
+        rows = (
+            await db.execute(select(AppSetting).where(AppSetting.group_name == "sms"))
+        ).scalars().all()
+        snapshot = [
+            (row.key, row.value, row.secret_ciphertext, row.is_secret) for row in rows
+        ]
+    yield
+    async with SessionLocal() as db:
+        await db.execute(delete(AppSetting).where(AppSetting.group_name == "sms"))
+        for key, value, cipher, is_secret in snapshot:
+            db.add(
+                AppSetting(
+                    key=key,
+                    group_name="sms",
+                    value=value,
+                    secret_ciphertext=cipher,
+                    is_secret=is_secret,
+                )
+            )
+        await db.commit()
 
 
 @pytest.fixture
