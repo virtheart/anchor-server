@@ -185,6 +185,8 @@ async def submit_onboarding(
 
 
 class ProfileUpdate(BaseModel):
+    # 昵称存在 AppUser 上，不属于 AppUserProfile，所以没完成引导也能改。
+    display_name: str | None = Field(default=None, min_length=1, max_length=24)
     age: int | None = Field(default=None, ge=14, le=100)
     gender: Gender | None = None
     focus_areas: list[FocusArea] | None = Field(default=None, min_length=1, max_length=8)
@@ -192,6 +194,11 @@ class ProfileUpdate(BaseModel):
     work_end: time | None = None
     energy_peak: EnergyPeak | None = None
     timezone: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def strip_display_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("focus_areas")
     @classmethod
@@ -219,7 +226,15 @@ async def update_profile(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> AppMeOut:
     profile = await db.get(AppUserProfile, auth.user.id)
+    if payload.display_name is not None:
+        auth.user.display_name = payload.display_name
+
+    # 只改昵称时不需要引导档案；动了档案字段才要求先完成引导。
+    profile_fields = payload.model_fields_set - {"display_name"}
     if profile is None:
+        if not profile_fields:
+            await db.commit()
+            return await load_me(db, auth.user)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再修改资料")
 
     work_start = payload.work_start if payload.work_start is not None else profile.work_start

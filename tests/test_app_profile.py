@@ -157,3 +157,51 @@ async def test_patch_profile_rejects_empty_and_duplicate_focus_areas(
         json={"focus_areas": ["work", "work"]},
     )
     assert response.status_code == 422
+
+
+async def test_patch_profile_updates_display_name(
+    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
+) -> None:
+    _, headers = account
+    response = await client.patch(
+        "/api/app/profile", headers=headers, json={"display_name": "  新昵称  "}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["display_name"] == "新昵称"
+
+    me = await client.get("/api/auth/me", headers=headers)
+    assert me.status_code == 200, me.text
+    assert me.json()["user"]["display_name"] == "新昵称"
+
+    # 只有空白字符等同于空昵称。
+    too_short = await client.patch(
+        "/api/app/profile", headers=headers, json={"display_name": "   "}
+    )
+    assert too_short.status_code == 422
+
+    too_long = await client.patch(
+        "/api/app/profile", headers=headers, json={"display_name": "名" * 25}
+    )
+    assert too_long.status_code == 422
+
+
+async def test_patch_display_name_allowed_before_onboarding(
+    client: httpx.AsyncClient,
+) -> None:
+    user_id, headers = await _create_user(with_profile=False)
+    try:
+        response = await client.patch(
+            "/api/app/profile", headers=headers, json={"display_name": "还没引导"}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["user"]["display_name"] == "还没引导"
+
+        # 混着档案字段仍然要求先完成引导。
+        response = await client.patch(
+            "/api/app/profile",
+            headers=headers,
+            json={"display_name": "还没引导", "work_start": "10:00"},
+        )
+        assert response.status_code == 409
+    finally:
+        await _delete_user(user_id)
