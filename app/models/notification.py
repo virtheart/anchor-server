@@ -30,6 +30,7 @@ NOTIFICATION_KINDS = (
     "morning_brief",
     "evening_review",
     "announcement",
+    "membership",
 )
 
 
@@ -46,7 +47,7 @@ class Notification(Base):
             "kind IN ('task_reminder', 'habit_reminder', 'project_invitation', "
             "'invitation_accepted', 'invitation_declined', 'member_removed', "
             "'task_assigned', 'comment_added', 'morning_brief', 'evening_review', "
-            "'announcement')",
+            "'announcement', 'membership')",
             name="ck_notifications_kind",
         ),
         UniqueConstraint("app_user_id", "dedupe_key", name="uq_notifications_user_dedupe"),

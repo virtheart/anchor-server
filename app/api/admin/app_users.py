@@ -24,6 +24,7 @@ from app.models.membership import AppUserMembership
 from app.models.notification import Notification
 from app.models.sharing import ProjectMember
 from app.models.task import Project, Task
+from app.services.account_push import push_account
 from app.services.audit import record_audit
 
 router = APIRouter(prefix="/app-users", tags=["admin-app-users"])
@@ -307,6 +308,8 @@ async def update_app_user_status(
         user_agent=get_user_agent(request),
     )
     await db.commit()
+    # 停用/恢复要立刻反映到在线 App：停用会同时踢掉会话，前端收到后直接退出。
+    await push_account(db, user.id, reason="account_status")
 
     return AppUserListItem(
         id=user.id,

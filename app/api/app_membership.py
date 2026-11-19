@@ -12,6 +12,7 @@ from app.core.db import get_session
 from app.core.redis import redis
 from app.models.membership import MembershipRedemption, RedemptionCode
 from app.services import membership as membership_service
+from app.services.account_push import push_account
 from app.services.membership import MembershipError
 
 router = APIRouter(prefix="/app/membership", tags=["app-membership"])
@@ -123,6 +124,8 @@ async def redeem(
     except MembershipError as error:
         raise HTTPException(status_code=error.status_code, detail=error.detail) from error
     view = await _view(db, auth.user.id)
+    # 兑换成功后同步推给该账号的其它在线设备（兑换发起端已经拿到响应体）。
+    await push_account(db, auth.user.id, reason="membership_redeem")
     return RedeemOut(
         membership=view,
         granted_days=result.redemption.duration_days,
