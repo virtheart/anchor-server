@@ -32,6 +32,7 @@ from app.services.douyin_oauth import (
     fetch_identity as fetch_douyin_identity,
 )
 from app.services.douyin_settings import get_douyin_settings
+from app.services.oauth_profile import profile_of
 from app.services.oauth_settings import get_xiaomi_settings
 from app.services.oauth_tickets import (
     OAuthTicketInvalid,
@@ -701,11 +702,14 @@ def _touch_identity(
 def _identity_row(
     user_id: UUID, account: PendingOAuthAccount, now: datetime
 ) -> AppUserIdentity:
+    nickname, avatar_url = profile_of(account.provider, account.claims)
     return AppUserIdentity(
         app_user_id=user_id,
         provider=account.provider,
         provider_user_id=account.provider_user_id,
         open_id=account.open_id,
+        nickname=nickname,
+        avatar_url=avatar_url,
         raw_profile=account.claims,
         last_login_at=now,
     )

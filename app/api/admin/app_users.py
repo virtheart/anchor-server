@@ -15,7 +15,7 @@ from app.api.admin.dependencies import (
     require_roles,
 )
 from app.core.db import get_session
-from app.models.app_user import AppUser, AppUserProfile, AppUserSession
+from app.models.app_user import AppUser, AppUserIdentity, AppUserProfile, AppUserSession
 from app.models.assistant import AssistantUsage
 from app.models.feedback import AppFeedback
 from app.models.focus import FocusSession
@@ -53,6 +53,10 @@ class AppUserStatusUpdate(BaseModel):
 
 
 _READERS = require_roles("superadmin", "admin", "support", "analyst")
+
+_IDENTITY_LABELS = {"wechat": "微信", "alipay": "支付宝", "douyin": "抖音"}
+
+_IDENTITY_ORDER = ("wechat", "alipay", "douyin")
 
 
 class AppUserProfileSummary(BaseModel):
@@ -131,12 +135,28 @@ class AppUserMembershipSummary(BaseModel):
     expires_at: datetime
 
 
+class AppUserIdentityItem(BaseModel):
+    """互联登录绑定；后台只读展示 + 解绑，不提供代绑。"""
+
+    id: UUID
+    provider: str
+    provider_user_id: str
+    nickname: str | None
+    open_id: str | None
+    union_id: str | None
+    last_login_at: datetime | None
+    created_at: datetime
+    # 解绑后是否会让用户失去所有登录方式（唯一绑定 + 无密码/手机号/邮箱）。
+    unbindable: bool
+
+
 class AppUserDetail(AppUserListItem):
     profile: AppUserProfileSummary | None
     membership: AppUserMembershipSummary | None
     stats: AppUserStats
     recent_sessions: list[AppUserSessionItem]
     recent_feedback: list[AppUserFeedbackItem]
+    identities: list[AppUserIdentityItem]
 
 
 async def _active_session_count(db: AsyncSession, user_id: UUID) -> int:
@@ -341,6 +361,66 @@ async def _scalar(db: AsyncSession, statement: Any) -> int:
     return int((await db.execute(statement)).scalar_one())
 
 
+@router.delete("/{user_id}/identities/{provider}", status_code=status.HTTP_204_NO_CONTENT)
+async def unbind_app_user_identity(
+    user_id: UUID,
+    provider: str,
+    request: Request,
+    auth: Annotated[AdminAuth, Depends(require_csrf)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    """运营代解绑：只在用户自己解不了（如换手机、账号被别人绑过）时使用。"""
+
+    if auth.admin.role not in ("superadmin", "admin", "support"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有操作权限")
+    label = _IDENTITY_LABELS.get(provider)
+    if label is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="不支持的登录渠道")
+
+    user = await db.get(AppUser, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+
+    stored = await db.scalar(
+        select(AppUserIdentity).where(
+            AppUserIdentity.app_user_id == user.id,
+            AppUserIdentity.provider == provider,
+        )
+    )
+    if stored is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=f"该用户未绑定{label}"
+        )
+
+    total = await _scalar(
+        db,
+        select(func.count())
+        .select_from(AppUserIdentity)
+        .where(AppUserIdentity.app_user_id == user.id),
+    )
+    if total <= 1 and not (user.password_hash or user.phone or user.email):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="这是该用户唯一的登录方式，解绑后将无法登录；请先为其设置密码或联系方式",
+        )
+
+    before = {"provider": provider, "provider_user_id": stored.provider_user_id}
+    await record_audit(
+        db,
+        admin_user_id=auth.admin.id,
+        action="app_user.identity.unbound",
+        target_type="app_user",
+        target_id=str(user.id),
+        before=before,
+        after={"unbound": True},
+        ip=get_client_ip(request),
+        user_agent=get_user_agent(request),
+    )
+    await db.delete(stored)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.get("/{user_id}", response_model=AppUserDetail)
 async def get_app_user_detail(
     user_id: UUID,
@@ -463,6 +543,19 @@ async def get_app_user_detail(
         .limit(5)
     )
 
+    identity_rows = list(
+        (
+            await db.scalars(
+                select(AppUserIdentity).where(AppUserIdentity.app_user_id == user.id)
+            )
+        ).all()
+    )
+    order = {provider: index for index, provider in enumerate(_IDENTITY_ORDER)}
+    identity_rows.sort(key=lambda item: order.get(item.provider, 99))
+    keep_other_login = bool(
+        user.password_hash or user.phone or user.email or len(identity_rows) > 1
+    )
+
     return AppUserDetail(
         id=user.id,
         phone=user.phone,
@@ -515,5 +608,19 @@ async def get_app_user_detail(
         recent_sessions=[AppUserSessionItem.model_validate(item) for item in sessions],
         recent_feedback=[
             AppUserFeedbackItem.model_validate(item) for item in feedback_rows.scalars()
+        ],
+        identities=[
+            AppUserIdentityItem(
+                id=item.id,
+                provider=item.provider,
+                provider_user_id=item.provider_user_id,
+                nickname=item.nickname,
+                open_id=item.open_id,
+                union_id=item.union_id,
+                last_login_at=item.last_login_at,
+                created_at=item.created_at,
+                unbindable=keep_other_login,
+            )
+            for item in identity_rows
         ],
     )
