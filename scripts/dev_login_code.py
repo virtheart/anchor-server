@@ -12,6 +12,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
+import sys
+from pathlib import Path
+
+# 直接 `uv run python scripts/dev_login_code.py` 运行时，sys.path[0] 是 scripts/，
+# 这里把仓库根目录补进去，避免 No module named 'app'。
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sqlalchemy import select
 
