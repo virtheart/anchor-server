@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +44,9 @@ FIELDS: dict[str, str] = {
     "budget_pass_ratio": "budget_pass_ratio",
     "budget_exceed_action": "budget_exceed_action",
     "keyword_block_action": "keyword_block_action",
+    "manual_reminder_enabled": "manual_reminder_enabled",
+    "manual_reminder_reviewer_minutes": "manual_reminder_reviewer_minutes",
+    "manual_reminder_escalation_minutes": "manual_reminder_escalation_minutes",
 }
 SECRET_KEY = "aliyun_access_key_secret"
 
@@ -91,6 +94,11 @@ class ModerationSettings(BaseModel):
 
     # 本地规则命中「block」级时的处置：直接拒绝（不花钱）或仍交阿里云判定
     keyword_block_action: KeywordBlockAction = "reject"
+
+    # 人工单超时提醒。计时从 manual_entered_at 起算，投递走 RabbitMQ。
+    manual_reminder_enabled: bool = True
+    manual_reminder_reviewer_minutes: int = Field(default=15, ge=1, le=1440)
+    manual_reminder_escalation_minutes: int = Field(default=30, ge=5, le=2880)
 
     @property
     def secret_value(self) -> str:
@@ -147,6 +155,9 @@ class ModerationSettingsUpdate(BaseModel):
     budget_pass_ratio: int = Field(default=80, ge=1, le=100)
     budget_exceed_action: BudgetAction = "degrade_manual"
     keyword_block_action: KeywordBlockAction = "reject"
+    manual_reminder_enabled: bool = True
+    manual_reminder_reviewer_minutes: int = Field(default=15, ge=1, le=1440)
+    manual_reminder_escalation_minutes: int = Field(default=30, ge=5, le=2880)
 
     @field_validator("aliyun_endpoint")
     @classmethod
@@ -169,6 +180,12 @@ class ModerationSettingsUpdate(BaseModel):
     @classmethod
     def normalize_secret(cls, value: str | None) -> str | None:
         return value if value else None
+
+    @model_validator(mode="after")
+    def check_reminder_order(self) -> ModerationSettingsUpdate:
+        if self.manual_reminder_escalation_minutes <= self.manual_reminder_reviewer_minutes:
+            raise ValueError("升级提醒的分钟数必须大于首次提醒")
+        return self
 
 
 class ModerationSettingsView(BaseModel):

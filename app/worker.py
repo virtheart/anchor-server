@@ -26,6 +26,7 @@ from app.models.task import Project, Task
 from app.services import push as push_service
 from app.services import search as search_service
 from app.services.moderation import orchestrator as moderation_ops
+from app.services.moderation import reminders as reminder_ops
 from app.services.moderation.settings import get_moderation_settings
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,9 @@ async def handle_job(payload: dict[str, Any]) -> None:
         await search_service.reindex_all()
     elif kind == "push.notification":
         await push_service.dispatch_notification(_uuid(payload, "notification_id"))
+    elif kind == "moderation.reminder":
+        async with SessionLocal() as db:
+            await reminder_ops.deliver_reminder(db, payload)
     else:
         raise ValueError(f"未知任务类型：{kind}")
 
@@ -115,10 +119,11 @@ async def bootstrap_indexes() -> None:
 
 
 async def moderation_loop(stop_event: asyncio.Event) -> None:
-    """周期扫描等待阿里云结果的审核单。
+    """周期扫描等待阿里云结果的审核单，以及进入人工后超时的提醒。
 
     独立协程而不是延时队列：worker 重启后延时队列里的任务会丢，
     而「扫描数据库 + 时间条件」天然可恢复，漏一次下一轮就补上。
+    超时提醒只负责入队，真正发信在 RabbitMQ 消费端，避免一次扫出几十条就并发打爆 SMTP。
     """
     while not stop_event.is_set():
         try:
@@ -127,6 +132,9 @@ async def moderation_loop(stop_event: asyncio.Event) -> None:
                 handled = await moderation_ops.poll_pending(db, config)
                 if handled:
                     logger.info("审核轮询处理 %s 条", handled)
+                reminded = await reminder_ops.scan_due_reminders(db, config)
+                if reminded:
+                    logger.info("审核超时提醒入队 %s 条", reminded)
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -6,6 +6,7 @@
                    只有 `approved` 时才把新值写回 `app_users`，所以审核期间对外始终是旧值。
 - [ModerationCall] 每次阿里云 API 调用一条成本记录（提交与轮询都记，轮询不计费）。
 - [ModerationKeyword] / [ModerationAllowlist] 本地规则引擎的词库与白名单。
+- [ModerationReminder] 人工单超时提醒的发送记录，唯一约束保证同一级只发一次。
 """
 
 from datetime import datetime
@@ -36,6 +37,8 @@ REVIEW_TARGETS = ("display_name", "avatar")
 REVIEW_STATUSES = ("pending", "approved", "rejected", "cancelled")
 REVIEW_STAGES = ("keyword", "aliyun", "manual", "done")
 KEYWORD_LEVELS = ("block", "review")
+REMINDER_LEVELS = ("reviewer", "admin")
+REMINDER_STATUSES = ("sent", "failed", "skipped")
 
 
 class ContentReview(Base):
@@ -71,6 +74,8 @@ class ContentReview(Base):
         Index("ix_content_reviews_queue", "status", "stage", "created_at"),
         Index("ix_content_reviews_user", "app_user_id", "created_at"),
         Index("ix_content_reviews_target_created", "target", "created_at"),
+        # 超时提醒扫描：只捞 pending + manual 且进入人工已超过阈值的单。
+        Index("ix_content_reviews_manual_wait", "status", "stage", "manual_entered_at"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -103,6 +108,59 @@ class ContentReview(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 进入人工队列的时刻。用独立的列而不是 created_at：前面两阶段可能耗几分钟，
+    # 从提交开始算会让审核员还没真正接手就被催。
+    manual_entered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ModerationReminder(Base):
+    """人工单超时提醒的发送记录。
+
+    一条 (审核单, 级别, 收件管理员) 最多一行：worker 重启、消息重投、扫描重复
+    都靠这个唯一约束挡住，不会给同一个人反复发同一级提醒。
+    """
+
+    __tablename__ = "moderation_reminders"
+    __table_args__ = (
+        CheckConstraint(
+            "level IN ('reviewer', 'admin')", name="ck_moderation_reminders_level"
+        ),
+        CheckConstraint(
+            "status IN ('sent', 'failed', 'skipped')",
+            name="ck_moderation_reminders_status",
+        ),
+        UniqueConstraint(
+            "review_id",
+            "level",
+            "recipient_admin_id",
+            name="uq_moderation_reminders_once",
+        ),
+        Index("ix_moderation_reminders_status", "status", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, server_default=text("uuidv7()")
+    )
+    review_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("content_reviews.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    recipient_admin_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("admin_users.id", ondelete="SET NULL"),
+    )
+    recipient_email: Mapped[str | None] = mapped_column(String(320))
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'sent'")
+    )
+    waited_minutes: Mapped[int | None] = mapped_column(Integer)
+    error: Mapped[str | None] = mapped_column(String(300))
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class ModerationCall(Base):

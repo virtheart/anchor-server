@@ -339,6 +339,17 @@ def _activate_avatar(user: AppUser, version: str) -> None:
     user.avatar_url = avatar_url_for(user.id, version)
 
 
+def _enter_manual(review: ContentReview) -> None:
+    """标记进入人工队列，并记录唯一一次计时起点。
+
+    有可能同一张单被重复走一遍流转（worker 重投），已经进过人工就不重置时钟，
+    否则每次重投都把 15 分钟重新数一遍，提醒永远不会触发。
+    """
+    review.stage = "manual"
+    if review.manual_entered_at is None:
+        review.manual_entered_at = datetime.now(UTC)
+
+
 def _keyword_snapshot(evaluation: TextEvaluation) -> dict[str, Any]:
     """把本地规则这一步的结果压成可展示的快照。
 
@@ -495,7 +506,7 @@ async def _advance(
                 reason="审核服务暂不可用，请稍后重试",
                 source="system",
             )
-        review.stage = "manual"
+        _enter_manual(review)
         await db.commit()
         return SubmitOutcome(
             status="pending",
@@ -506,7 +517,7 @@ async def _advance(
         )
 
     if manual_on:
-        review.stage = "manual"
+        _enter_manual(review)
         await db.commit()
         return SubmitOutcome(
             status="pending",
@@ -766,7 +777,7 @@ async def _poll_one(
         return 1
 
     if manual_on:
-        review.stage = "manual"
+        _enter_manual(review)
         await db.commit()
         return 1
 
@@ -796,7 +807,7 @@ async def _hand_over_to_manual(
     state["fallback"] = reason
     review.aliyun_result = state
     if manual_on:
-        review.stage = "manual"
+        _enter_manual(review)
         await db.commit()
         return
     user = await db.get(AppUser, review.app_user_id)

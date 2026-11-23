@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.db import SessionLocal
 from app.core.rabbit import queue_status
 from app.core.redis import redis
+from app.models.moderation import ModerationReminder
 from app.models.push import PushCampaign
 from app.services.backups import list_backups
 
@@ -141,6 +142,26 @@ async def collect_alerts(db: AsyncSession) -> list[dict[str, Any]]:
                         f"最近一次备份在 {age.total_seconds() / 3600:.1f} 小时前",
                     )
                 )
+
+    # 审核提醒无人可发：配置里没有任何启用的收件人，属于需要人工处理的配置问题。
+    skipped_reminders = await db.scalar(
+        select(func.count())
+        .select_from(ModerationReminder)
+        .where(
+            ModerationReminder.status == "skipped",
+            ModerationReminder.created_at >= datetime.now(UTC) - timedelta(hours=24),
+        )
+    )
+    if skipped_reminders:
+        alerts.append(
+            _alert(
+                "moderation.reminder.no_recipient",
+                "warning",
+                "审核超时提醒无人可发",
+                f"近 24 小时有 {skipped_reminders} 条提醒找不到启用的收件人，"
+                "请检查管理员角色与状态",
+            )
+        )
 
     since = datetime.now(UTC) - timedelta(hours=24)
     failed = (
