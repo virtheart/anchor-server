@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
@@ -97,6 +97,60 @@ async def update_settings(
     return after
 
 
+# 鉴权类错误：这些才是「AK 或签名有问题」，必须报错。
+_AUTH_ERROR_KEYS = (
+    "signaturedoesnotmatch",
+    "signature",
+    "invalidaccesskeyid",
+    "accesskey",
+    "invalidsecuritytoken",
+    "forbidden",
+    "nopermission",
+    "not authorized",
+    "denied",
+)
+
+# 服务未开通/欠费：这类也会带 `Forbidden`，不单独识别就会被误报成 AK 问题。
+_SERVICE_ERROR_KEYS = (
+    "servicenotopen",
+    "service not open",
+    "notopened",
+    "service not activated",
+    "not activated",
+    "未开通",
+    "arrearage",
+    "欠费",
+)
+
+# 参数类错误：能走到这一步说明签名已经通过，只是请求参数不被接受。
+_PARAM_ERROR_KEYS = (
+    "parameter invalid",
+    "parameterinvalid",
+    "invalidparameter",
+    "invalid parameter",
+    "parameter is mandatory",
+    "parametererror",
+    "missingparameter",
+)
+
+
+def _classify_probe_error(text: str) -> Literal["auth", "service", "parameter", "other"]:
+    """给探测失败分类。
+
+    注意顺序：参数类要**先**判断。阿里云对非法 reqId 返回的是
+    `parameter invalid(reqId)`，里面也含 "invalid"，先判鉴权会把它误判成 AK 错误 ——
+    这正是「AK 明明没错却提示鉴权失败」的来源。
+    """
+    lowered = text.lower()
+    if any(key in lowered for key in _SERVICE_ERROR_KEYS):
+        return "service"
+    if any(key in lowered for key in _PARAM_ERROR_KEYS):
+        return "parameter"
+    if any(key in lowered for key in _AUTH_ERROR_KEYS):
+        return "auth"
+    return "other"
+
+
 class ConnectionTestResponse(BaseModel):
     status: Literal["ok", "error"]
     message: str
@@ -124,29 +178,47 @@ async def test_connection(
         )
 
     started = datetime.now(UTC)
+    # 用随机 UUID 而不是全零：全零会被服务端当成非法 number 直接拒绝
+    # （`parameter invalid(reqId)`），而随机值能走到「任务不存在」这一步。
+    probe_req_id = str(uuid4())
     try:
-        await aliyun.fetch_result(config, "00000000-0000-0000-0000-000000000000")
+        await aliyun.fetch_result(config, probe_req_id)
     except aliyun.AliyunModerationError as exc:
         latency = (datetime.now(UTC) - started).total_seconds() * 1000
         text = str(exc)
-        auth_issue = any(
-            key in text.lower()
-            for key in ("signature", "accesskey", "forbidden", "denied", "invalid")
-        )
+        kind = _classify_probe_error(text)
         await record_audit(
             db,
             admin_user_id=auth.admin.id,
             action="settings.moderation.tested",
             target_type="moderation",
             target_id=config.aliyun_endpoint,
-            after={"ok": not auth_issue, "message": text[:300]},
+            after={"ok": kind != "auth", "message": text[:300], "kind": kind},
             ip=get_client_ip(request),
             user_agent=get_user_agent(request),
         )
         await db.commit()
-        if auth_issue:
+        if kind == "auth":
             return ConnectionTestResponse(
-                status="error", message="鉴权失败，请检查 AccessKey 与权限", latency_ms=latency,
+                status="error",
+                message="鉴权失败，请检查 AccessKey 与权限",
+                latency_ms=latency,
+                detail=text[:300],
+            )
+        if kind == "service":
+            return ConnectionTestResponse(
+                status="error",
+                message="鉴权通过，但内容审核服务未开通或已欠费",
+                latency_ms=latency,
+                detail=text[:300],
+            )
+        if kind == "parameter":
+            # 能拿到参数校验错误，说明签名与非对称校验已经通过，
+            # 只是探测请求本身不被接受 —— 这不影响真实审核调用。
+            return ConnectionTestResponse(
+                status="ok",
+                message="鉴权正常（服务端已校验签名，仅探测请求被参数校验拒绝）",
+                latency_ms=latency,
                 detail=text[:300],
             )
         # 任务不存在说明鉴权通过，这正是预期结果。

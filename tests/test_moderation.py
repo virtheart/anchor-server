@@ -570,3 +570,23 @@ async def test_name_change_degrades_when_storage_unavailable(
             await db.execute(select(ContentReview).where(ContentReview.app_user_id == user_id))
         ).scalars().one()
         assert review.aliyun_result == {"skipped": "image_unavailable"}
+
+
+def test_probe_error_is_not_mistaken_for_auth_failure() -> None:
+    """「测试连接」不能把参数错误报成鉴权失败。
+
+    真实踩过的坑：阿里云对非法 reqId 返回 `parameter invalid(reqId)`，
+    旧实现只按子串 `invalid` 判断，于是 AK 明明正确也提示「鉴权失败」。
+    能走到参数校验说明签名已经通过，这恰恰是鉴权成功的证据。
+    """
+    from app.api.admin.moderation import _classify_probe_error
+
+    assert _classify_probe_error("parameter invalid(reqId)") == "parameter"
+    assert _classify_probe_error("InvalidParameter: reqId is mandatory") == "parameter"
+    assert _classify_probe_error("SignatureDoesNotMatch") == "auth"
+    assert _classify_probe_error("InvalidAccessKeyId.NotFound") == "auth"
+    assert _classify_probe_error("Forbidden.RAM") == "auth"
+    # 服务未开通也带 Forbidden，不能混成 AK 问题
+    assert _classify_probe_error("Forbidden.ServiceNotOpen") == "service"
+    assert _classify_probe_error("Service not activated") == "service"
+    assert _classify_probe_error("task not exist") == "other"
