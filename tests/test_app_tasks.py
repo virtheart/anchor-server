@@ -838,8 +838,20 @@ async def test_requires_authentication(client: httpx.AsyncClient) -> None:
 
 
 async def test_free_plan_limits_active_reminders(
-    client: httpx.AsyncClient, user: TaskTestUser
+    client: httpx.AsyncClient,
+    user: TaskTestUser,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from app.services import free_limits_settings
+
+    # 后台配置可改上限；这里固定为 3，验证超限后拒绝、Pro 后放行。
+    async def _configured_limit(session: object) -> free_limits_settings.FreeLimitsSettings:
+        return free_limits_settings.FreeLimitsSettings(active_reminder_limit=3)
+
+    monkeypatch.setattr(
+        free_limits_settings, "get_free_limits_settings", _configured_limit
+    )
+
     tomorrow = (datetime.now(UTC) + timedelta(days=1)).date().isoformat()
     for index in range(3):
         await _create_task(

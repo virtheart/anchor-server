@@ -13,6 +13,7 @@ from app.api.admin import (
     douyin_settings,
     email_settings,
     feedback,
+    free_limits_settings,
     membership,
     metrics,
     oauth_settings,
@@ -35,6 +36,7 @@ router.include_router(email_settings.router)
 router.include_router(sms_settings.router)
 router.include_router(storage_settings.router)
 router.include_router(assistant_settings.router)
+router.include_router(free_limits_settings.router)
 router.include_router(oauth_settings.router)
 router.include_router(alipay_settings.router)
 router.include_router(douyin_settings.router)

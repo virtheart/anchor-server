@@ -1,7 +1,7 @@
 """Free / Pro 权益门控。
 
 免费版限制：
-- 最多 3 个进行中的提醒；
+- 进行中的提醒数量上限可在后台「免费权益」调整，默认 12；
 - 只能查看最近 7 天历史；
 - 高级统计（周报与趋势）需要 Pro；
 - 项目协作邀请需要 Pro。
@@ -17,9 +17,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.task import Task
-from app.services import membership
+from app.services import free_limits_settings, membership
 
-FREE_ACTIVE_REMINDERS = 3
 FREE_HISTORY_DAYS = 7
 
 PRO_REQUIRED_MESSAGE = "该功能需要 HostBox Pro，可在 App 内一次买断开通"
@@ -56,9 +55,28 @@ async def ensure_reminder_capacity(
     exclude_task_id: UUID | None = None,
     now: datetime | None = None,
 ) -> None:
-    """免费用户最多保留 3 个未来仍会触发的提醒。"""
+    """免费用户可保留的进行中提醒数量由后台「免费权益」设置决定。
+
+    Pro 用户不受限。计数口径：未完成、未删除、触发时间在未来且带提醒的任务。
+    """
     if await is_pro(db, user_id):
         return
+
+    config = await free_limits_settings.get_free_limits_settings(db)
+    limit = config.active_reminder_limit
+
+    def _rejected() -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "reminder_limit_reached",
+                "limit": limit,
+                "message": (f"免费版最多同时保留 {limit} 个进行中的提醒，开通 Pro 后可无限设置"),
+            },
+        )
+
+    if limit <= 0:
+        raise _rejected()
 
     conditions = [
         Task.app_user_id == user_id,
@@ -71,15 +89,5 @@ async def ensure_reminder_capacity(
     if exclude_task_id is not None:
         conditions.append(Task.id != exclude_task_id)
     count = await db.scalar(select(func.count()).select_from(Task).where(*conditions))
-    if (count or 0) >= FREE_ACTIVE_REMINDERS:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "code": "reminder_limit_reached",
-                "limit": FREE_ACTIVE_REMINDERS,
-                "message": (
-                    f"免费版最多同时保留 {FREE_ACTIVE_REMINDERS} 个进行中的提醒，"
-                    "开通 Pro 后可无限设置"
-                ),
-            },
-        )
+    if (count or 0) >= limit:
+        raise _rejected()
