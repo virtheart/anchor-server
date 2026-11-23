@@ -1,6 +1,8 @@
 from app.models.admin import AdminAuditLog, AdminSession, AdminUser
+from app.models.app_release import AppRelease
 from app.models.app_user import AppUser, AppUserIdentity, AppUserProfile, AppUserSession
 from app.models.assistant import AssistantUsage
+from app.models.billing import AiCreditTransaction, AiCreditWallet, BillingOrder
 from app.models.collaboration import TaskActivity, TaskAttachment, TaskComment
 from app.models.email import EmailOutbox
 from app.models.feedback import AppFeedback
@@ -21,15 +23,19 @@ __all__ = [
     "AdminAuditLog",
     "AdminSession",
     "AdminUser",
+    "AiCreditTransaction",
+    "AiCreditWallet",
+    "AssistantUsage",
+    "BillingOrder",
     "AppDeviceToken",
     "AppFeedback",
+    "AppRelease",
     "AppSetting",
     "AppUser",
     "AppUserIdentity",
     "AppUserMembership",
     "AppUserProfile",
     "AppUserSession",
-    "AssistantUsage",
     "EmailOutbox",
     "FocusSession",
     "Habit",

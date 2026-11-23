@@ -3,7 +3,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,6 +39,7 @@ class AppUserListItem(BaseModel):
     display_name: str
     avatar_url: str | None
     status: str
+    cohort: str
     last_login_at: datetime | None
     created_at: datetime
     active_sessions: int
@@ -49,8 +50,15 @@ class AppUserList(BaseModel):
     total: int
 
 
-class AppUserStatusUpdate(BaseModel):
-    status: Literal["active", "disabled"]
+class AppUserUpdate(BaseModel):
+    status: Literal["active", "disabled"] | None = None
+    cohort: Literal["standard", "beta"] | None = None
+
+    @model_validator(mode="after")
+    def require_field(self) -> "AppUserUpdate":
+        if self.status is None and self.cohort is None:
+            raise ValueError("至少提供一个要更新的字段")
+        return self
 
 
 _READERS = require_roles("superadmin", "admin", "support", "analyst")
@@ -186,6 +194,7 @@ async def list_app_users(
     db: Annotated[AsyncSession, Depends(get_session)],
     query: Annotated[str | None, Query(max_length=120)] = None,
     status_filter: Annotated[Literal["active", "disabled"] | None, Query(alias="status")] = None,
+    cohort_filter: Annotated[Literal["standard", "beta"] | None, Query(alias="cohort")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AppUserList:
@@ -201,6 +210,8 @@ async def list_app_users(
         )
     if status_filter:
         filters.append(AppUser.status == status_filter)
+    if cohort_filter:
+        filters.append(AppUser.cohort == cohort_filter)
 
     total_result = await db.execute(
         select(func.count()).select_from(AppUser).where(*filters)
@@ -248,6 +259,7 @@ async def list_app_users(
             display_name=user.display_name,
             avatar_url=user.avatar_url,
             status=user.status,
+            cohort=user.cohort,
             last_login_at=user.last_login_at,
             created_at=user.created_at,
             active_sessions=counts.get(user.id, 0),
@@ -258,9 +270,9 @@ async def list_app_users(
 
 
 @router.patch("/{user_id}", response_model=AppUserListItem)
-async def update_app_user_status(
+async def update_app_user(
     user_id: UUID,
-    payload: AppUserStatusUpdate,
+    payload: AppUserUpdate,
     request: Request,
     auth: Annotated[AdminAuth, Depends(require_csrf)],
     db: Annotated[AsyncSession, Depends(get_session)],
@@ -271,7 +283,49 @@ async def update_app_user_status(
     user = await db.get(AppUser, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
-    if user.status == payload.status:
+
+    status_changed = payload.status is not None and payload.status != user.status
+    cohort_changed = payload.cohort is not None and payload.cohort != user.cohort
+
+    if status_changed:
+        before = {"status": user.status}
+        user.status = payload.status
+        if payload.status == "disabled":
+            await db.execute(
+                update(AppUserSession)
+                .where(
+                    AppUserSession.app_user_id == user.id,
+                    AppUserSession.revoked_at.is_(None),
+                )
+                .values(revoked_at=datetime.now(UTC))
+            )
+        await record_audit(
+            db,
+            admin_user_id=auth.admin.id,
+            action=f"app_user.{'disabled' if payload.status == 'disabled' else 'enabled'}",
+            target_type="app_user",
+            target_id=str(user.id),
+            before=before,
+            after={"status": payload.status},
+            ip=get_client_ip(request),
+            user_agent=get_user_agent(request),
+        )
+
+    if cohort_changed:
+        await record_audit(
+            db,
+            admin_user_id=auth.admin.id,
+            action="app_user.cohort.updated",
+            target_type="app_user",
+            target_id=str(user.id),
+            before={"cohort": user.cohort},
+            after={"cohort": payload.cohort},
+            ip=get_client_ip(request),
+            user_agent=get_user_agent(request),
+        )
+        user.cohort = payload.cohort
+
+    if not status_changed and not cohort_changed:
         return AppUserListItem(
             id=user.id,
             phone=user.phone,
@@ -279,37 +333,19 @@ async def update_app_user_status(
             display_name=user.display_name,
             avatar_url=user.avatar_url,
             status=user.status,
+            cohort=user.cohort,
             last_login_at=user.last_login_at,
             created_at=user.created_at,
             active_sessions=await _active_session_count(db, user.id),
         )
 
-    before = {"status": user.status}
-    user.status = payload.status
-    if payload.status == "disabled":
-        await db.execute(
-            update(AppUserSession)
-            .where(
-                AppUserSession.app_user_id == user.id,
-                AppUserSession.revoked_at.is_(None),
-            )
-            .values(revoked_at=datetime.now(UTC))
-        )
-
-    await record_audit(
-        db,
-        admin_user_id=auth.admin.id,
-        action=f"app_user.{'disabled' if payload.status == 'disabled' else 'enabled'}",
-        target_type="app_user",
-        target_id=str(user.id),
-        before=before,
-        after={"status": payload.status},
-        ip=get_client_ip(request),
-        user_agent=get_user_agent(request),
-    )
     await db.commit()
-    # 停用/恢复要立刻反映到在线 App：停用会同时踢掉会话，前端收到后直接退出。
-    await push_account(db, user.id, reason="account_status")
+    # 在线 App 需要立刻切换入口：停用会退出登录，分组变化会显示/隐藏 AI 入口。
+    await push_account(
+        db,
+        user.id,
+        reason="account_status" if status_changed else "cohort",
+    )
 
     return AppUserListItem(
         id=user.id,
@@ -318,6 +354,7 @@ async def update_app_user_status(
         display_name=user.display_name,
         avatar_url=user.avatar_url,
         status=user.status,
+        cohort=user.cohort,
         last_login_at=user.last_login_at,
         created_at=user.created_at,
         active_sessions=await _active_session_count(db, user.id),
@@ -566,6 +603,7 @@ async def get_app_user_detail(
         display_name=user.display_name,
         avatar_url=user.avatar_url,
         status=user.status,
+        cohort=user.cohort,
         last_login_at=user.last_login_at,
         created_at=user.created_at,
         active_sessions=await _active_session_count(db, user.id),

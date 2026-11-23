@@ -1,7 +1,7 @@
 """用户头像对象存储。
 
 头像是私有桶中的固定对象 `{prefix}/avatars/{user_id}/avatar`，
-读取时由 API 校验后 307 跳转到短时签名 URL，不生成永久公开地址。
+读取时由 API 从对象存储流式转发，不生成公开地址，也不依赖签名链接是否可达。
 """
 
 from __future__ import annotations
@@ -67,17 +67,4 @@ async def save_avatar(config: StorageSettings, user_id: UUID, upload: UploadFile
     except s3_media.ObjectStorageError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY, detail="头像上传失败，请稍后重试"
-        ) from exc
-
-
-async def avatar_signed_url(config: StorageSettings, user_id: UUID) -> str | None:
-    require_storage(config)
-    key = avatar_object_key(config, user_id)
-    try:
-        if not await s3_media.object_exists(config, key):
-            return None
-        return s3_media.presigned_get_url(config, key)
-    except s3_media.ObjectStorageError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail="头像读取失败，请稍后重试"
         ) from exc

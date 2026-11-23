@@ -9,6 +9,7 @@ from sqlalchemy import delete, func, select
 
 from app.core.app_tokens import create_access_token
 from app.core.db import SessionLocal, engine
+from app.core.redis import redis
 from app.models.app_user import AppUser, AppUserProfile, AppUserSession
 from app.models.assistant import AssistantUsage
 from app.services import assistant as assistant_service
@@ -37,7 +38,11 @@ class AssistantUser:
 
 async def _create_user() -> AssistantUser:
     async with SessionLocal() as db:
-        user = AppUser(email=f"assistant-{uuid4().hex}@example.com", display_name="计划测试")
+        user = AppUser(
+            email=f"assistant-{uuid4().hex}@example.com",
+            display_name="计划测试",
+            cohort="beta",
+        )
         db.add(user)
         await db.flush()
         db.add(
@@ -333,15 +338,17 @@ async def test_plan_daily_quota(
     user = await make_user()
 
     async def _limits(_db):
-        return AssistantSettings(free_daily_limit=1, pro_daily_limit=1)
+        return AssistantSettings(free_daily_points=2)
 
-    monkeypatch.setattr("app.services.membership.get_assistant_settings", _limits)
+    monkeypatch.setattr("app.api.app_assistant.get_assistant_settings", _limits)
+    await redis.delete(f"assistant:free:{user.id}:{date.today().isoformat()}")
 
     first = await client.post("/api/app/assistant/plan", headers=user.headers, json={})
     assert first.status_code == 200, first.text
     second = await client.post("/api/app/assistant/plan", headers=user.headers, json={})
-    assert second.status_code == 429
-    assert "次数已用完" in second.json()["detail"]
+    assert second.status_code == 402
+    assert second.json()["detail"]["code"] == "ai_quota_exhausted"
+    await redis.delete(f"assistant:free:{user.id}:{date.today().isoformat()}")
 
 
 async def test_chat_validates_actions_and_records_usage(
@@ -637,3 +644,19 @@ async def test_plan_records_deepseek_tokens(
     assert row.model == "deepseek-chat"
     assert row.prompt_tokens == 333
     assert row.completion_tokens == 22
+
+
+async def test_standard_cohort_cannot_use_assistant(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[AssistantUser]],
+) -> None:
+    user = await make_user()
+    async with SessionLocal() as db:
+        row = await db.get(AppUser, user.id)
+        assert row is not None
+        row.cohort = "standard"
+        await db.commit()
+
+    response = await client.post("/api/app/assistant/plan", headers=user.headers, json={})
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"]["code"] == "ai_unavailable"

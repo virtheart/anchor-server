@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.security import decrypt_secret, encrypt_secret
 from app.models.settings import AppSetting
 
@@ -15,6 +16,7 @@ ALIPAY_KEY_PREFIX = "oauth.alipay."
 
 ALIPAY_FIELD_KEYS: dict[str, str] = {
     "enabled": f"{ALIPAY_KEY_PREFIX}enabled",
+    "payment_enabled": f"{ALIPAY_KEY_PREFIX}payment_enabled",
     "sandbox": f"{ALIPAY_KEY_PREFIX}sandbox",
     "app_id": f"{ALIPAY_KEY_PREFIX}app_id",
     "pid": f"{ALIPAY_KEY_PREFIX}pid",
@@ -27,6 +29,7 @@ class AlipayOAuthSettings(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     enabled: bool = False
+    payment_enabled: bool = False
     sandbox: bool = False
     app_id: str = Field(default="", max_length=64)
     pid: str = Field(default="", max_length=64)
@@ -53,11 +56,16 @@ class AlipayOAuthSettings(BaseModel):
             and self.alipay_public_key
         )
 
+    @property
+    def payment_configured(self) -> bool:
+        return bool(self.payment_enabled and self.configured)
+
 
 class AlipayOAuthSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool
+    payment_enabled: bool = False
     sandbox: bool
     app_id: str = Field(max_length=64)
     pid: str = Field(max_length=64)
@@ -78,12 +86,15 @@ class AlipayOAuthSettingsUpdate(BaseModel):
 
 class AlipayOAuthSettingsView(BaseModel):
     enabled: bool
+    payment_enabled: bool
     sandbox: bool
     app_id: str
     pid: str
     alipay_public_key: str
     private_key_set: bool
     configured: bool
+    payment_configured: bool
+    notify_url: str
     updated_at: datetime | None
 
 
@@ -110,12 +121,15 @@ def _to_view(
 ) -> AlipayOAuthSettingsView:
     return AlipayOAuthSettingsView(
         enabled=config.enabled,
+        payment_enabled=config.payment_enabled,
         sandbox=config.sandbox,
         app_id=config.app_id,
         pid=config.pid,
         alipay_public_key=config.alipay_public_key,
         private_key_set=bool(config.app_private_key),
         configured=config.configured,
+        payment_configured=config.payment_configured,
+        notify_url=f"{settings.public_base_url.rstrip('/')}/api/payments/alipay/notify",
         updated_at=updated_at,
     )
 

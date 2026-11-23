@@ -11,6 +11,7 @@ from sqlalchemy import delete
 from app.core.app_tokens import create_access_token
 from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserSession
+from app.models.membership import AppUserMembership
 
 
 @pytest.fixture(autouse=True)
@@ -834,3 +835,50 @@ async def test_deleting_recurring_occurrence_or_future(
 async def test_requires_authentication(client: httpx.AsyncClient) -> None:
     assert (await client.get("/api/app/tasks")).status_code == 401
     assert (await client.get("/api/app/projects")).status_code == 401
+
+
+async def test_free_plan_limits_active_reminders(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    tomorrow = (datetime.now(UTC) + timedelta(days=1)).date().isoformat()
+    for index in range(3):
+        await _create_task(
+            client,
+            user.headers,
+            title=f"提醒 {index}",
+            scheduled_on=tomorrow,
+            reminder="at_time",
+        )
+
+    response = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "第四个提醒",
+            "scheduled_on": tomorrow,
+            "scheduled_time": "10:00",
+            "reminder": "at_time",
+        },
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"]["code"] == "reminder_limit_reached"
+
+    async with SessionLocal() as db:
+        db.add(
+            AppUserMembership(
+                app_user_id=user.id,
+                plan="pro",
+                source="manual",
+                expires_at=datetime.now(UTC) + timedelta(days=365),
+            )
+        )
+        await db.commit()
+
+    created = await _create_task(
+        client,
+        user.headers,
+        title="Pro 后第四个提醒",
+        scheduled_on=tomorrow,
+        reminder="at_time",
+    )
+    assert created["remind_at"] is not None

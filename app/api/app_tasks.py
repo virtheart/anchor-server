@@ -13,7 +13,7 @@ from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
-from app.services import search_events
+from app.services import plan_limits, search_events
 from app.services import sharing as sharing_service
 from app.services.activity import record_activity
 from app.services.notifications import emit_notification, publish_notifications
@@ -991,6 +991,14 @@ async def list_tasks(
         conditions.append(Task.scheduled_on <= scheduled_to)
     if untriaged is not None:
         conditions.append(Task.triaged_at.is_(None) if untriaged else Task.triaged_at.is_not(None))
+    if completed is not False and not await plan_limits.is_pro(db, auth.user.id):
+        # 免费版只保留最近 7 天历史；进行中的任务始终可见。
+        conditions.append(
+            or_(
+                Task.completed_at.is_(None),
+                Task.completed_at >= plan_limits.free_history_start(),
+            )
+        )
 
     result = await db.execute(
         select(Task)
@@ -1067,6 +1075,15 @@ async def create_task(
     )
     now = datetime.now(UTC)
     timezone, quiet_window = await _user_reminder_prefs(db, auth.user.id)
+    remind_at = compute_remind_at(
+        payload.scheduled_on,
+        payload.scheduled_time,
+        payload.reminder,
+        timezone,
+        quiet_window,
+    )
+    if remind_at is not None and remind_at >= now:
+        await plan_limits.ensure_reminder_capacity(db, auth.user.id, now=now)
     task = Task(
         app_user_id=auth.user.id,
         project_id=project_id,
@@ -1081,13 +1098,7 @@ async def create_task(
         duration_minutes=payload.duration_minutes,
         reminder=payload.reminder,
         remind_at_place=payload.remind_at_place,
-        remind_at=compute_remind_at(
-            payload.scheduled_on,
-            payload.scheduled_time,
-            payload.reminder,
-            timezone,
-            quiet_window,
-        ),
+        remind_at=remind_at,
         repeat_kind=payload.repeat_kind,
         repeat_weekdays=weekdays,
         repeat_end=repeat_end,
@@ -1252,6 +1263,15 @@ async def update_task(
             task.completed_at = None
     if triaged is not None:
         task.triaged_at = now if triaged else None
+    if (
+        task.remind_at is not None
+        and task.remind_at >= now
+        and task.completed_at is None
+        and task.skipped_at is None
+    ):
+        await plan_limits.ensure_reminder_capacity(
+            db, task.app_user_id, exclude_task_id=task.id, now=now
+        )
     if task.is_highlighted:
         await _clear_other_highlights(
             db, task.app_user_id, task.scheduled_on, keep_id=task.id

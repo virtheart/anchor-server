@@ -26,7 +26,9 @@ class AppUser(Base):
     __tablename__ = "app_users"
     __table_args__ = (
         CheckConstraint("status IN ('active', 'disabled')", name="ck_app_users_status"),
+        CheckConstraint("cohort IN ('standard', 'beta')", name="ck_app_users_cohort"),
         Index("ix_app_users_status_created", "status", "created_at"),
+        Index("ix_app_users_cohort", "cohort"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -39,6 +41,13 @@ class AppUser(Base):
     )
     avatar_url: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=text("'active'"))
+    # standard / beta：内测分组才开放 AI 入口与 AI 点数商品。
+    cohort: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="standard",
+        server_default=text("'standard'"),
+    )
     password_hash: Mapped[str | None] = mapped_column(Text)
     password_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

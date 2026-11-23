@@ -64,3 +64,32 @@ async def get_current_app_auth(
 ) -> AppAuth:
     token = bearer_token(request.headers.get("authorization", ""))
     return await resolve_app_auth(db, token)
+
+
+def _ai_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"code": "ai_unavailable", "message": "AI 助手暂未对当前账号开放"},
+    )
+
+
+async def require_beta_cohort(
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+) -> AppAuth:
+    """AI 能力只对后台标记为内测分组的账号开放。"""
+    if auth.user.cohort != "beta":
+        raise _ai_unavailable()
+    return auth
+
+
+async def get_optional_app_auth(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> AppAuth | None:
+    """匿名可访问的接口用它区分登录用户；凭证无效时按未登录处理。"""
+    if not request.headers.get("authorization", "").strip():
+        return None
+    try:
+        return await get_current_app_auth(request, db)
+    except HTTPException:
+        return None

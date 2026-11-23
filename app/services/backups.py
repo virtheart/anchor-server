@@ -1,15 +1,22 @@
 import asyncio
+import logging
 import os
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.engine import make_url
 
 from app.core.config import settings
 
+logger = logging.getLogger(__name__)
+
 BACKUP_TIMEOUT_SECONDS = 180
 BACKUP_KEEP_DAYS = 14
+BACKUP_HOUR = 3
+BACKUP_MINUTE = 30
+BACKUP_TZ = ZoneInfo("Asia/Shanghai")
 
 
 def backup_directory() -> Path:
@@ -158,3 +165,49 @@ async def run_backup() -> tuple[bool, str]:
         detail = (stderr or b"").decode(errors="replace").strip()
         return False, (detail or message or "备份失败")[:300]
     return True, message or "备份完成"
+
+
+def next_backup_at(now: datetime) -> datetime:
+    """计算下一次备份时间：每天 03:30（Asia/Shanghai）。"""
+    run_at = now.replace(
+        hour=BACKUP_HOUR, minute=BACKUP_MINUTE, second=0, microsecond=0
+    )
+    if run_at <= now:
+        run_at += timedelta(days=1)
+    return run_at
+
+
+async def _maybe_catch_up() -> None:
+    """启动时若超过 24 小时没有备份，先补一次，避免等待到凌晨。"""
+    latest = await asyncio.to_thread(latest_backup_at)
+    if latest is not None and datetime.now(UTC) - latest <= timedelta(hours=24):
+        return
+    ok, message = await run_backup()
+    if ok:
+        logger.info("启动补齐备份完成：%s", message)
+    else:
+        logger.warning("启动补齐备份失败：%s", message)
+
+
+async def run_backup_scheduler(stop_event: asyncio.Event) -> None:
+    """内置每日备份，生产环境不再依赖宿主机 cron。"""
+    try:
+        await _maybe_catch_up()
+    except Exception:
+        logger.exception("启动补齐备份异常")
+    while not stop_event.is_set():
+        now = datetime.now(BACKUP_TZ)
+        delay = (next_backup_at(now) - now).total_seconds()
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            return
+        except TimeoutError:
+            pass
+        try:
+            ok, message = await run_backup()
+            if ok:
+                logger.info("自动备份完成：%s", message)
+            else:
+                logger.warning("自动备份失败：%s", message)
+        except Exception:
+            logger.exception("自动备份异常")

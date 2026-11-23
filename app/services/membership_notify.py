@@ -51,21 +51,28 @@ async def notify_membership_activated(
     user_id: UUID,
     duration_days: int,
     expires_at: datetime,
+    lifetime: bool = False,
 ) -> None:
     """会员开通后的三路通知。调用方已提交过发放结果。"""
     user = await db.get(AppUser, user_id)
     if user is None:
         return
-    end_text = _end_text(expires_at)
+    end_text = "永久" if lifetime else _end_text(expires_at)
+    body = (
+        f"你的 {PLAN_LABEL} 永久会员已生效，永久有效。"
+        if lifetime
+        else f"你的 {PLAN_LABEL} 会员已生效，本次 {duration_days} 天，有效期至 {end_text}。"
+    )
     notification = await emit_notification(
         db,
         app_user_id=user_id,
         kind="membership",
         title=f"{PLAN_LABEL} 会员已开通",
-        body=f"你的 {PLAN_LABEL} 会员已生效，本次 {duration_days} 天，有效期至 {end_text}。",
+        body=body,
         dedupe_key=f"membership:{uuid4().hex}",
         data={
             "plan": PLAN_PRO,
+            "lifetime": lifetime,
             "duration_days": duration_days,
             "expires_at": expires_at.isoformat(),
         },
@@ -89,6 +96,7 @@ async def notify_membership_activated(
         plan_name=PLAN_LABEL,
         expires_at=expires_at,
         duration_days=duration_days,
+        lifetime=lifetime,
     )
 
 
@@ -180,6 +188,7 @@ async def _deliver_email(
     expires_at: datetime,
     duration_days: int | None = None,
     days_left: int | None = None,
+    lifetime: bool = False,
 ) -> None:
     if not user.email:
         return
@@ -202,6 +211,7 @@ async def _deliver_email(
                 plan_name=plan_name,
                 expires_at=expires_at,
                 duration_days=duration_days or 0,
+                lifetime=lifetime,
             )
         await db.commit()
     except EmailError as exc:

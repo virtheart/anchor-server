@@ -35,10 +35,15 @@ class MembershipOut(BaseModel):
     plan: str
     plan_name: str
     active: bool
+    lifetime: bool
     expires_at: datetime | None
     assistant_daily_limit: int
     pro_daily_limit: int
     assistant_used_today: int
+    ai_credits: int
+    free_daily_points: int
+    free_points_used: int
+    free_points_remaining: int
     redemptions: list[RedemptionOut]
 
 
@@ -93,12 +98,15 @@ async def _view(db: AsyncSession, user_id: UUID) -> MembershipOut:
         plan=state.plan,
         plan_name=state.plan_name,
         active=state.active,
+        lifetime=state.lifetime,
         expires_at=state.expires_at,
         assistant_daily_limit=state.daily_limit,
         pro_daily_limit=state.pro_daily_limit,
-        assistant_used_today=await membership_service.assistant_used_today(
-            user_id, datetime.now(UTC).date()
-        ),
+        assistant_used_today=state.free_points_used,
+        ai_credits=state.ai_credits,
+        free_daily_points=state.free_daily_points,
+        free_points_used=state.free_points_used,
+        free_points_remaining=state.free_points_remaining,
         redemptions=redemptions,
     )
 

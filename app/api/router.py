@@ -2,9 +2,11 @@ from fastapi import APIRouter
 
 from app.api import (
     admin,
+    alipay_notify,
     app_account,
     app_assistant,
     app_auth,
+    app_billing,
     app_collaboration,
     app_feedback,
     app_focus,
@@ -21,6 +23,7 @@ from app.api import (
     app_sharing,
     app_tasks,
     health,
+    public_app,
 )
 from app.core.config import settings
 
@@ -43,5 +46,8 @@ api_router.include_router(app_habits.router)
 api_router.include_router(app_focus.router)
 api_router.include_router(app_feedback.router)
 api_router.include_router(app_membership.router)
+api_router.include_router(app_billing.router)
 api_router.include_router(app_assistant.router)
+api_router.include_router(alipay_notify.router)
+api_router.include_router(public_app.router)
 api_router.include_router(admin.router)

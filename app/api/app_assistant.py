@@ -1,19 +1,21 @@
+from datetime import UTC, datetime
 from datetime import date as Date
-from datetime import datetime, timezone
 from time import perf_counter
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.app_dependencies import AppAuth, get_current_app_auth
+from app.api.app_dependencies import AppAuth, require_beta_cohort
 from app.core.db import get_session
-from app.core.redis import redis
 from app.models.assistant import AssistantUsage
+from app.services import ai_credits
 from app.services import assistant as assistant_service
 from app.services import membership as membership_service
+from app.services.assistant_settings import get_assistant_settings
 
 router = APIRouter(prefix="/app/assistant", tags=["app-assistant"])
 
@@ -40,7 +42,7 @@ def _aigc(
         content_producer=AIGC_PRODUCER,
         produce_id=uuid4(),
         model=usage.model,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
 
@@ -149,22 +151,33 @@ class RebalanceOut(BaseModel):
     aigc: AigcOut | None = None
 
 
+def _today() -> Date:
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+
 async def _consume_quota(
     db: AsyncSession, user_id: UUID, kind: str, day: Date
-) -> None:
-    key = f"assistant:{kind}:{user_id}:{day.isoformat()}"
+) -> ai_credits.QuotaCharge:
+    settings = await get_assistant_settings(db)
     try:
-        count = await redis.incr(key)
-        if count == 1:
-            await redis.expire(key, 60 * 60 * 48)
-    except Exception:
-        return
-    limit = await membership_service.assistant_limit_for_user(db, user_id)
-    if count > limit:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="今天的 AI 助手次数已用完，Pro 会员每日额度更高",
+        return await ai_credits.consume_quota(
+            db, user_id, kind, day, free_limit=settings.free_daily_points
         )
+    except ai_credits.InsufficientCredits as exc:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "code": "ai_quota_exhausted",
+                "message": "今天的免费 AI 点数已用完，购买点数包可继续使用",
+                "free_points": settings.free_daily_points,
+                "ai_credits": exc.balance,
+            },
+        ) from exc
+
+
+async def _refund_quota(db: AsyncSession, charge: ai_credits.QuotaCharge) -> None:
+    await charge.refund(db)
+    await db.commit()
 
 
 async def _record_usage(
@@ -193,14 +206,22 @@ async def _record_usage(
 @router.post("/plan", response_model=PlanOut)
 async def create_plan(
     payload: PlanRequest,
-    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    auth: Annotated[AppAuth, Depends(require_beta_cohort)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> PlanOut:
-    day = payload.date or Date.today()
-    await _consume_quota(db, auth.user.id, "plan", day)
+    day = payload.date or _today()
+    charge = await _consume_quota(db, auth.user.id, "plan", _today())
     started = perf_counter()
     usage = assistant_service.LLMUsage()
-    result = await assistant_service.generate_plan(db, auth.user.id, day, usage=usage)
+    try:
+        result = await assistant_service.generate_plan(
+            db, auth.user.id, day, usage=usage
+        )
+    except Exception:
+        await _refund_quota(db, charge)
+        raise
+    if result.source != "deepseek" and charge.source == "credits":
+        await charge.refund(db)
     await _record_usage(
         db,
         user_id=auth.user.id,
@@ -230,18 +251,24 @@ async def create_plan(
 @router.post("/chat", response_model=ChatOut)
 async def create_chat(
     payload: ChatRequest,
-    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    auth: Annotated[AppAuth, Depends(require_beta_cohort)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> ChatOut:
-    await _consume_quota(db, auth.user.id, "chat", Date.today())
+    charge = await _consume_quota(db, auth.user.id, "chat", _today())
     started = perf_counter()
     usage = assistant_service.LLMUsage()
-    reply, actions, source = await assistant_service.chat(
-        db,
-        auth.user.id,
-        [(message.role, message.content) for message in payload.messages],
-        usage=usage,
-    )
+    try:
+        reply, actions, source = await assistant_service.chat(
+            db,
+            auth.user.id,
+            [(message.role, message.content) for message in payload.messages],
+            usage=usage,
+        )
+    except Exception:
+        await _refund_quota(db, charge)
+        raise
+    if source != "deepseek" and charge.source == "credits":
+        await charge.refund(db)
     await _record_usage(
         db,
         user_id=auth.user.id,
@@ -261,10 +288,10 @@ async def create_chat(
 @router.post("/breakdown", response_model=BreakdownOut)
 async def create_breakdown(
     payload: BreakdownRequest,
-    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    auth: Annotated[AppAuth, Depends(require_beta_cohort)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> BreakdownOut:
-    await _consume_quota(db, auth.user.id, "breakdown", Date.today())
+    charge = await _consume_quota(db, auth.user.id, "breakdown", _today())
     started = perf_counter()
     usage = assistant_service.LLMUsage()
     try:
@@ -277,11 +304,18 @@ async def create_breakdown(
             usage=usage,
         )
     except LookupError as exc:
+        await _refund_quota(db, charge)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
+        await _refund_quota(db, charge)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
+    except Exception:
+        await _refund_quota(db, charge)
+        raise
+    if source != "deepseek" and charge.source == "credits":
+        await charge.refund(db)
     await _record_usage(
         db,
         user_id=auth.user.id,
@@ -302,15 +336,21 @@ async def create_breakdown(
 @router.post("/brain-dump", response_model=BrainDumpOut)
 async def create_brain_dump(
     payload: BrainDumpRequest,
-    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    auth: Annotated[AppAuth, Depends(require_beta_cohort)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> BrainDumpOut:
-    await _consume_quota(db, auth.user.id, "brain_dump", Date.today())
+    charge = await _consume_quota(db, auth.user.id, "brain_dump", _today())
     started = perf_counter()
     usage = assistant_service.LLMUsage()
-    tasks, source = await assistant_service.brain_dump(
-        db, auth.user.id, payload.text, usage=usage
-    )
+    try:
+        tasks, source = await assistant_service.brain_dump(
+            db, auth.user.id, payload.text, usage=usage
+        )
+    except Exception:
+        await _refund_quota(db, charge)
+        raise
+    if source != "deepseek" and charge.source == "credits":
+        await charge.refund(db)
     await _record_usage(
         db,
         user_id=auth.user.id,
@@ -328,15 +368,21 @@ async def create_brain_dump(
 
 @router.post("/rebalance", response_model=RebalanceOut)
 async def create_rebalance(
-    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    auth: Annotated[AppAuth, Depends(require_beta_cohort)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> RebalanceOut:
-    await _consume_quota(db, auth.user.id, "rebalance", Date.today())
+    charge = await _consume_quota(db, auth.user.id, "rebalance", _today())
     started = perf_counter()
     usage = assistant_service.LLMUsage()
-    summary, moves, source = await assistant_service.rebalance(
-        db, auth.user.id, usage=usage
-    )
+    try:
+        summary, moves, source = await assistant_service.rebalance(
+            db, auth.user.id, usage=usage
+        )
+    except Exception:
+        await _refund_quota(db, charge)
+        raise
+    if source != "deepseek" and charge.source == "credits":
+        await charge.refund(db)
     await _record_usage(
         db,
         user_id=auth.user.id,
@@ -350,4 +396,31 @@ async def create_rebalance(
         moves=[RebalanceMoveOut(**move) for move in moves],
         source=source,
         aigc=_aigc(source, usage),
+    )
+
+
+class QuotaOut(BaseModel):
+    plan: str
+    lifetime: bool
+    free_daily_points: int
+    free_points_used: int
+    free_points_remaining: int
+    ai_credits: int
+    costs: dict[str, int]
+
+
+@router.get("/quota", response_model=QuotaOut)
+async def get_quota(
+    auth: Annotated[AppAuth, Depends(require_beta_cohort)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> QuotaOut:
+    state = await membership_service.membership_state(db, auth.user.id)
+    return QuotaOut(
+        plan=state.plan,
+        lifetime=state.lifetime,
+        free_daily_points=state.free_daily_points,
+        free_points_used=state.free_points_used,
+        free_points_remaining=state.free_points_remaining,
+        ai_credits=state.ai_credits,
+        costs=ai_credits.AI_KIND_COSTS,
     )

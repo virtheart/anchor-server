@@ -13,6 +13,7 @@ from app.core.app_tokens import create_access_token
 from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserProfile, AppUserSession
 from app.models.habit import Habit
+from app.models.membership import AppUserMembership
 from app.models.notification import Notification
 from app.services.reminders import (
     process_due_briefs,
@@ -46,6 +47,14 @@ async def _create_user() -> NotifyUser:
             device_name="pytest",
         )
         db.add(session)
+        db.add(
+            AppUserMembership(
+                app_user_id=user.id,
+                plan="pro",
+                source="manual",
+                expires_at=datetime.now(UTC) + timedelta(days=365),
+            )
+        )
         await db.commit()
         token, _ = create_access_token(user_id=user.id, session_id=session.id)
         return NotifyUser(

@@ -3,20 +3,20 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.redis import redis
 from app.models.app_user import AppUser
 from app.models.membership import AppUserMembership, MembershipRedemption, RedemptionCode
+from app.services import ai_credits
 from app.services.assistant_settings import get_assistant_settings
 
 PLAN_FREE = "free"
 PLAN_PRO = "pro"
 
 PLAN_NAMES = {PLAN_FREE: "Anchor Free", PLAN_PRO: "Anchor Pro"}
-ASSISTANT_KINDS = ("plan", "chat", "breakdown", "brain_dump", "rebalance")
 
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 _CODE_LENGTH = 12
@@ -34,9 +34,14 @@ class MembershipState:
     plan: str
     plan_name: str
     active: bool
+    lifetime: bool
     expires_at: datetime | None
     daily_limit: int
     pro_daily_limit: int
+    ai_credits: int
+    free_daily_points: int
+    free_points_used: int
+    free_points_remaining: int
 
 
 @dataclass(slots=True)
@@ -59,6 +64,8 @@ async def active_membership(
     row = await db.get(AppUserMembership, user_id)
     if row is None:
         return None
+    if row.lifetime:
+        return row
     if row.expires_at <= (now or datetime.now(UTC)):
         return None
     return row
@@ -70,36 +77,27 @@ async def membership_state(
     membership = await active_membership(db, user_id, now=now)
     plan = PLAN_PRO if membership is not None else PLAN_FREE
     assistant = await get_assistant_settings(db)
-    daily_limit = assistant.pro_daily_limit if plan == PLAN_PRO else assistant.free_daily_limit
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    free_limit = assistant.free_daily_points
+    used = await assistant_used_today(user_id, day)
+    balance = await ai_credits.wallet_balance(db, user_id)
     return MembershipState(
         plan=plan,
         plan_name=PLAN_NAMES[plan],
         active=membership is not None,
+        lifetime=bool(membership.lifetime) if membership is not None else False,
         expires_at=membership.expires_at if membership is not None else None,
-        daily_limit=daily_limit,
+        daily_limit=free_limit,
         pro_daily_limit=assistant.pro_daily_limit,
+        ai_credits=balance,
+        free_daily_points=free_limit,
+        free_points_used=min(used, free_limit),
+        free_points_remaining=max(0, free_limit - used),
     )
 
 
-async def assistant_limit_for_user(db: AsyncSession, user_id: UUID) -> int:
-    return (await membership_state(db, user_id)).daily_limit
-
-
 async def assistant_used_today(user_id: UUID, day: date) -> int:
-    keys = [
-        f"assistant:{kind}:{user_id}:{day.isoformat()}" for kind in ASSISTANT_KINDS
-    ]
-    try:
-        values = await redis.mget(keys)
-    except Exception:
-        return 0
-    total = 0
-    for value in values:
-        try:
-            total += int(value or 0)
-        except (TypeError, ValueError):
-            continue
-    return total
+    return await ai_credits.free_daily_used(user_id, day)
 
 
 async def grant_membership(
@@ -110,10 +108,14 @@ async def grant_membership(
     source: str,
     code_id: UUID | None = None,
     admin_id: UUID | None = None,
+    billing_order_id: UUID | None = None,
+    lifetime: bool = False,
     now: datetime | None = None,
 ) -> AppUserMembership:
     """发放/顺延会员；调用方负责提交事务。"""
-    if duration_days < 1 or duration_days > 3650:
+    if lifetime:
+        duration_days = 36500
+    elif duration_days < 1 or duration_days > 3650:
         raise MembershipError("会员时长必须在 1-3650 天之间")
     moment = now or datetime.now(UTC)
     # 锁住用户行，串行化同一用户的并发发放，避免会员到期时间互相覆盖。
@@ -124,25 +126,33 @@ async def grant_membership(
         raise MembershipError("用户不存在", 404)
 
     membership = await db.get(AppUserMembership, user_id)
-    base = moment
-    if membership is not None and membership.expires_at > moment:
-        base = membership.expires_at
-    expires_at = base + timedelta(days=duration_days)
+    if membership is not None and membership.lifetime:
+        expires_at = membership.expires_at
+    elif lifetime:
+        expires_at = moment + timedelta(days=36500)
+    else:
+        base = moment
+        if membership is not None and membership.expires_at > moment:
+            base = membership.expires_at
+        expires_at = base + timedelta(days=duration_days)
     if membership is None:
         membership = AppUserMembership(
             app_user_id=user_id,
             plan=PLAN_PRO,
             source=source,
+            lifetime=lifetime,
             expires_at=expires_at,
         )
         db.add(membership)
     else:
         membership.plan = PLAN_PRO
         membership.source = source
+        membership.lifetime = membership.lifetime or lifetime
         membership.expires_at = expires_at
     db.add(
         MembershipRedemption(
             code_id=code_id,
+            billing_order_id=billing_order_id,
             app_user_id=user_id,
             plan=PLAN_PRO,
             duration_days=duration_days,

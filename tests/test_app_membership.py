@@ -120,7 +120,9 @@ async def test_membership_defaults_to_free(
         assistant = await get_assistant_settings(db)
     assert body["plan"] == "free"
     assert body["active"] is False
-    assert body["assistant_daily_limit"] == assistant.free_daily_limit
+    assert body["lifetime"] is False
+    assert body["assistant_daily_limit"] == assistant.free_daily_points
+    assert body["ai_credits"] == 0
     assert body["expires_at"] is None
     assert body["redemptions"] == []
 
@@ -144,7 +146,7 @@ async def test_redeem_extends_and_rejects_reuse(
             assistant = await get_assistant_settings(db)
         assert first["plan"] == "pro"
         assert first["active"] is True
-        assert first["assistant_daily_limit"] == assistant.pro_daily_limit
+        assert first["assistant_daily_limit"] == assistant.free_daily_points
         first_expiry = datetime.fromisoformat(first["expires_at"])
 
         duplicate = await client.post(
@@ -204,9 +206,9 @@ async def test_multiuser_code_and_ai_limit_by_plan(
     code_id, code = await _seed_code(duration_days=1, max_uses=2)
 
     async def _limits(_db):
-        return AssistantSettings(free_daily_limit=2, pro_daily_limit=3)
+        return AssistantSettings(free_daily_points=2)
 
-    monkeypatch.setattr("app.services.membership.get_assistant_settings", _limits)
+    monkeypatch.setattr("app.api.app_assistant.get_assistant_settings", _limits)
     try:
         response = await client.post(
             "/api/app/membership/redeem",
@@ -220,20 +222,18 @@ async def test_multiuser_code_and_ai_limit_by_plan(
             assert member is not None and member.expires_at > datetime.now(UTC)
             day = date.today()
             await _consume_quota(db, free_user.id, "plan", day)
-            await _consume_quota(db, free_user.id, "plan", day)
             with pytest.raises(HTTPException):
                 await _consume_quota(db, free_user.id, "plan", day)
-            await _consume_quota(db, pro_user.id, "chat", day)
+            # Pro 不再提高免费 AI 点数，AI 额度独立购买。
             await _consume_quota(db, pro_user.id, "chat", day)
             await _consume_quota(db, pro_user.id, "chat", day)
             with pytest.raises(HTTPException):
                 await _consume_quota(db, pro_user.id, "chat", day)
     finally:
         for user in (free_user, pro_user):
-            for kind in ("plan", "chat"):
-                await redis.delete(
-                    f"assistant:{kind}:{user.id}:{date.today().isoformat()}"
-                )
+            await redis.delete(
+                f"assistant:free:{user.id}:{date.today().isoformat()}"
+            )
         await _cleanup_codes([code_id])
 
 

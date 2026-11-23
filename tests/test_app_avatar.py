@@ -86,11 +86,10 @@ async def test_upload_and_fetch_avatar(
     assert url.startswith(f"/api/app/avatars/{user_id}?v=")
 
     image = await client.get(url)
-    assert image.status_code == 307
-    location = image.headers["location"]
-    assert location.startswith("https://signed.example/")
-    assert f"anchor-test/avatars/{user_id}/avatar" in location
-    assert image.headers["cache-control"] == "private, max-age=60"
+    assert image.status_code == 200
+    assert image.content == PNG_1PX
+    assert image.headers["content-type"] == "image/png"
+    assert image.headers["cache-control"] == "private, max-age=3600"
     assert image.headers["x-content-type-options"] == "nosniff"
 
     key = f"anchor-test/avatars/{user_id}/avatar"
@@ -127,8 +126,9 @@ async def test_replace_avatar_keeps_single_object(
     assert len(fake_object_storage) == 1
 
     image = await client.get(second_url)
-    assert image.status_code == 307
-    assert f"anchor-test/avatars/{user_id}/avatar" in image.headers["location"]
+    assert image.status_code == 200
+    assert image.content == JPEG_STUB
+    assert image.headers["content-type"] == "image/jpeg"
 
 
 async def test_upload_rejects_non_image(

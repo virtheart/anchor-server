@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 class AppUserOut(BaseModel):
@@ -14,8 +14,15 @@ class AppUserOut(BaseModel):
     display_name: str
     avatar_url: str | None
     status: str
+    cohort: str
     last_login_at: datetime | None
     created_at: datetime
+
+    @field_validator("cohort", mode="before")
+    @classmethod
+    def _default_cohort(cls, value: str | None) -> str:
+        # 新建用户尚未 flush 时列默认值还没落到实例上，按普通用户返回。
+        return value or "standard"
 
 
 class TokenResponse(BaseModel):

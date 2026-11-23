@@ -26,6 +26,7 @@ ASSISTANT_FIELD_KEYS: dict[str, str] = {
     "timeout_seconds": f"{ASSISTANT_KEY_PREFIX}deepseek.timeout_seconds",
     "free_daily_limit": f"{ASSISTANT_KEY_PREFIX}free_daily_limit",
     "pro_daily_limit": f"{ASSISTANT_KEY_PREFIX}pro_daily_limit",
+    "free_daily_points": f"{ASSISTANT_KEY_PREFIX}free_daily_points",
 }
 ASSISTANT_SECRET_KEY = f"{ASSISTANT_KEY_PREFIX}deepseek.api_key"
 
@@ -47,6 +48,7 @@ class AssistantSettings(BaseModel):
     timeout_seconds: float = Field(default=30.0, ge=3, le=120)
     free_daily_limit: int = Field(default=60, ge=0, le=10000)
     pro_daily_limit: int = Field(default=200, ge=0, le=10000)
+    free_daily_points: int = Field(default=5, ge=0, le=10000)
     api_key: SecretStr | None = None
 
     @property
@@ -67,6 +69,7 @@ class AssistantSettingsUpdate(BaseModel):
     timeout_seconds: float = Field(default=30, ge=3, le=120)
     free_daily_limit: int = Field(default=60, ge=0, le=10000)
     pro_daily_limit: int = Field(default=200, ge=0, le=10000)
+    free_daily_points: int = Field(default=5, ge=0, le=10000)
     api_key: str | None = Field(default=None, max_length=512)
 
     @field_validator("base_url")
@@ -103,6 +106,7 @@ class AssistantSettingsView(BaseModel):
     timeout_seconds: float
     free_daily_limit: int
     pro_daily_limit: int
+    free_daily_points: int
     api_key_set: bool
     api_key_source: Literal["database", "environment", "none"]
     configured: bool
@@ -132,6 +136,7 @@ def _env_settings() -> AssistantSettings:
         timeout_seconds=settings.deepseek_timeout_seconds,
         free_daily_limit=settings.assistant_daily_limit,
         pro_daily_limit=settings.assistant_pro_daily_limit,
+        free_daily_points=5,
         api_key=settings.deepseek_api_key if settings.deepseek_api_key.get_secret_value() else None,
     )
 
@@ -185,6 +190,7 @@ async def get_assistant_settings_view(session: AsyncSession) -> AssistantSetting
         timeout_seconds=config.timeout_seconds,
         free_daily_limit=config.free_daily_limit,
         pro_daily_limit=config.pro_daily_limit,
+        free_daily_points=config.free_daily_points,
         api_key_set=bool(config.secret_value),
         api_key_source=await _secret_source(session),
         configured=bool(config.base_url and config.model and config.secret_value),
@@ -236,6 +242,7 @@ async def save_assistant_settings(
         "timeout_seconds": update.timeout_seconds,
         "free_daily_limit": update.free_daily_limit,
         "pro_daily_limit": update.pro_daily_limit,
+        "free_daily_points": update.free_daily_points,
     }
     for field, key in ASSISTANT_FIELD_KEYS.items():
         await _upsert(
@@ -280,6 +287,7 @@ def update_from_settings(config: AssistantSettings) -> AssistantSettingsUpdate:
         timeout_seconds=config.timeout_seconds,
         free_daily_limit=config.free_daily_limit,
         pro_daily_limit=config.pro_daily_limit,
+        free_daily_points=config.free_daily_points,
         api_key=config.secret_value or None,
     )
 

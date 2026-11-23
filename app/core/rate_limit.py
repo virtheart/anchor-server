@@ -28,6 +28,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             not path.startswith(f"{prefix}/")
             or path.startswith(f"{prefix}/admin")
             or path.startswith(f"{prefix}/health")
+            or path.startswith(f"{prefix}/payments/alipay/notify")
             or path.startswith(f"{prefix}/docs")
             or path.startswith(f"{prefix}/openapi")
         ):

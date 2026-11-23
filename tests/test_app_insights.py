@@ -12,6 +12,7 @@ from sqlalchemy import delete, select
 from app.core.app_tokens import create_access_token
 from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserProfile, AppUserSession
+from app.models.membership import AppUserMembership
 from app.models.task import Task
 
 ZONE = ZoneInfo("Asia/Shanghai")
@@ -29,7 +30,7 @@ class InsightTestUser:
     headers: dict[str, str]
 
 
-async def _create_user(timezone: str = "Asia/Shanghai") -> InsightTestUser:
+async def _create_user(timezone: str = "Asia/Shanghai", *, pro: bool = True) -> InsightTestUser:
     async with SessionLocal() as db:
         user = AppUser(
             email=f"insights-test-{uuid4().hex}@example.com",
@@ -59,6 +60,15 @@ async def _create_user(timezone: str = "Asia/Shanghai") -> InsightTestUser:
             device_name="pytest",
         )
         db.add(session)
+        if pro:
+            db.add(
+                AppUserMembership(
+                    app_user_id=user.id,
+                    plan="pro",
+                    source="manual",
+                    expires_at=datetime.now(UTC) + timedelta(days=365),
+                )
+            )
         await db.commit()
         token, _ = create_access_token(user_id=user.id, session_id=session.id)
         return InsightTestUser(
@@ -390,3 +400,25 @@ async def test_completed_at_is_cleared_when_task_reopened(
     )
     assert response.status_code == 200, response.text
     assert (await _weeks(client, user.headers))["weeks"][0]["tasks_done"] == 0
+
+
+async def test_free_plan_limits_history_and_advanced_stats(
+    client: httpx.AsyncClient,
+) -> None:
+    free = await _create_user(pro=False)
+    try:
+        for path in ("/api/app/insights/weeks", "/api/app/insights/trends"):
+            response = await client.get(path, headers=free.headers)
+            assert response.status_code == 403, response.text
+            assert response.json()["detail"]["code"] == "pro_required"
+
+        # 完成记录仍可读取，但历史天数被截断到 7 天。
+        response = await client.get(
+            "/api/app/insights/completions",
+            headers=free.headers,
+            params={"days": 90},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["items"] == []
+    finally:
+        await _delete_user(free)

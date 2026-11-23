@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.core.db import get_session
-from app.services import insights
+from app.services import insights, plan_limits
 
 router = APIRouter(prefix="/app", tags=["app-insights"])
 
@@ -76,6 +76,7 @@ async def list_weeks(
     db: Annotated[AsyncSession, Depends(get_session)],
     count: Annotated[int, Query(ge=1, le=8)] = 4,
 ) -> WeeksOut:
+    await plan_limits.ensure_pro(db, auth.user.id, "insights.weeks")
     timezone, weeks = await insights.weekly_overview(db, auth.user.id, count=count)
     return WeeksOut(
         timezone=timezone,
@@ -88,6 +89,7 @@ async def get_trends(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> TrendsOut:
+    await plan_limits.ensure_pro(db, auth.user.id, "insights.trends")
     timezone, periods = await insights.trends_overview(db, auth.user.id)
     return TrendsOut(
         timezone=timezone,
@@ -104,6 +106,10 @@ async def list_completions(
     days: Annotated[int, Query(ge=1, le=365)] = 30,
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ) -> CompletionsOut:
+    if days > plan_limits.FREE_HISTORY_DAYS and not await plan_limits.is_pro(
+        db, auth.user.id
+    ):
+        days = plan_limits.FREE_HISTORY_DAYS
     items = await insights.recent_completions(db, auth.user.id, days=days, limit=limit)
     return CompletionsOut(
         items=[

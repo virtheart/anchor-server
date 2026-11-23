@@ -154,13 +154,33 @@ async def collect_alerts(db: AsyncSession) -> list[dict[str, Any]]:
         )
     ).scalar_one()
     if failed > 0:
-        alerts.append(
-            _alert(
-                "push.failed",
-                "warning",
-                "推送全部失败",
-                f"过去 24 小时有 {failed} 条推送完全失败",
+        reasons = (
+            (
+                await db.execute(
+                    select(PushCampaign.error)
+                    .where(
+                        PushCampaign.created_at >= since,
+                        PushCampaign.status == "failed",
+                    )
+                    .order_by(PushCampaign.created_at.desc())
+                    .limit(5)
+                )
             )
+            .scalars()
+            .all()
+        )
+        unique = list(
+            dict.fromkeys(
+                reason.strip() for reason in reasons if reason and reason.strip()
+            )
+        )[:3]
+        detail = f"过去 24 小时有 {failed} 条推送未送达"
+        if unique:
+            detail += "：" + "；".join(unique)
+        if any("未启用" in reason or "设备" in reason for reason in unique):
+            detail += "。请检查「推送设置」与 App 设备注册情况"
+        alerts.append(
+            _alert("push.failed", "warning", "推送未送达", detail[:400])
         )
 
     return alerts

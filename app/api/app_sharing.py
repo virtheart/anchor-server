@@ -13,7 +13,7 @@ from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project
-from app.services import search_events
+from app.services import plan_limits, search_events
 from app.services import sharing as sharing_service
 from app.services.email import EmailError, send_email
 from app.services.notifications import emit_notification, publish_notifications
@@ -373,6 +373,7 @@ async def create_invitation(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> InvitationCreatedOut:
+    await plan_limits.ensure_pro(db, auth.user.id, "collaboration")
     access = await sharing_service.project_access(
         db, auth.user.id, project_id, minimum="owner"
     )

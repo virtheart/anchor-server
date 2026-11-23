@@ -42,6 +42,7 @@ class Settings(BaseSettings):
 
     ops_backup_dir: str = "../anchor-deploy/backups"
     ops_backup_script: str = "../anchor-deploy/ops/backup.sh"
+    backup_worker_enabled: bool = True
     alert_poll_seconds: int = 120
 
     rate_limit_enabled: bool = True

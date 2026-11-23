@@ -2,6 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -39,6 +40,9 @@ class AppUserMembership(Base):
     plan: Mapped[str] = mapped_column(String(20), nullable=False, server_default=text("'pro'"))
     source: Mapped[str] = mapped_column(
         String(20), nullable=False, server_default=text("'redeem'")
+    )
+    lifetime: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -96,6 +100,7 @@ class MembershipRedemption(Base):
     __tablename__ = "membership_redemptions"
     __table_args__ = (
         UniqueConstraint("code_id", "app_user_id", name="uq_membership_redemptions_code_user"),
+        UniqueConstraint("billing_order_id", name="uq_membership_redemptions_billing_order"),
         CheckConstraint("plan IN ('pro')", name="ck_membership_redemptions_plan"),
         CheckConstraint(
             "source IN ('redeem', 'manual', 'payment')",
@@ -110,6 +115,9 @@ class MembershipRedemption(Base):
     )
     code_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True), ForeignKey("redemption_codes.id", ondelete="SET NULL")
+    )
+    billing_order_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("billing_orders.id", ondelete="SET NULL")
     )
     app_user_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),

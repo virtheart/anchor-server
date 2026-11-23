@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,8 +11,10 @@ from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.api.app_schemas import AppUserOut
 from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
-from app.services.avatars import avatar_signed_url, avatar_url_for, save_avatar
+from app.services import s3_media
+from app.services.avatars import avatar_object_key, avatar_url_for, save_avatar
 from app.services.reminders import recompute_user_reminders, resolve_timezone
+from app.services.storage import require_storage
 from app.services.storage_settings import get_storage_settings
 
 router = APIRouter(prefix="/app", tags=["app-profile"])
@@ -357,20 +359,34 @@ async def upload_avatar(
 async def get_avatar(
     user_id: UUID,
     db: Annotated[AsyncSession, Depends(get_session)],
-) -> RedirectResponse:
-    """头像走短时签名地址；图片组件无需携带 token，但链接会过期。"""
+) -> StreamingResponse:
+    """头像由后端从私有桶流式转发。
+
+    不走 307 跳转签名地址：签名地址依赖对象存储对外可达，且会过期，
+    在私有桶/内网 endpoint/HTTP 场景下手机端经常加载失败。
+    """
     user = await db.get(AppUser, user_id)
     if user is None or not user.avatar_url:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
     config = await get_storage_settings(db)
-    signed_url = await avatar_signed_url(config, user_id)
-    if signed_url is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
-    return RedirectResponse(
-        signed_url,
-        status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+    require_storage(config)
+    key = avatar_object_key(config, user_id)
+    try:
+        meta = await s3_media.head_object(config, key)
+    except s3_media.ObjectNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在"
+        ) from exc
+    except s3_media.ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="头像读取失败，请稍后重试"
+        ) from exc
+    return StreamingResponse(
+        s3_media.iter_object(config, key),
+        media_type=str(meta["content_type"]),
         headers={
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=60",
+            "Cache-Control": "private, max-age=3600",
+            "Content-Length": str(meta["content_length"]),
         },
     )

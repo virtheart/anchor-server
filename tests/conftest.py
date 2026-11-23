@@ -4,7 +4,8 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.api import app_collaboration, app_profile, health
+from app.api import app_collaboration, app_profile, health, public_app
+from app.api.admin import app_releases as admin_app_releases
 from app.core.config import settings
 from app.main import app
 from app.services import s3_media
@@ -28,6 +29,15 @@ def fake_object_storage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> dict[tuple[str, str], tuple[bytes, str]]:
     objects: dict[tuple[str, str], tuple[bytes, str]] = {}
+    metadata_map: dict[tuple[str, str], dict[str, str]] = {}
+
+    def presign_put_url(config, key, *, content_type, metadata=None, expires_in=1800):
+        if metadata:
+            metadata_map[(config.bucket, key)] = dict(metadata)
+        return (
+            f"https://signed.example/{config.bucket}/{key}"
+            f"?put=1&expires={expires_in}"
+        )
 
     async def put_object(config, key, data, *, content_type, cache_control=None):
         objects[(config.bucket, key)] = (data, content_type)
@@ -37,6 +47,12 @@ def fake_object_storage(
 
     async def object_exists(config, key):
         return (config.bucket, key) in objects
+
+    def presign_download_url(config, key, *, file_name, content_type, expires_in):
+        return (
+            f"https://signed.example/{config.bucket}/{key}"
+            f"?get=1&expires={expires_in}&name={file_name}"
+        )
 
     def presigned_get_url(config, key):
         return (
@@ -52,6 +68,20 @@ def fake_object_storage(
         for offset in range(0, len(data), chunk_size):
             yield data[offset : offset + chunk_size]
 
+    async def upload_fileobj(config, key, fileobj, *, content_type, cache_control=None):
+        fileobj.seek(0)
+        objects[(config.bucket, key)] = (fileobj.read(), content_type)
+
+    async def head_object(config, key):
+        entry = objects.get((config.bucket, key))
+        if entry is None:
+            raise s3_media.ObjectNotFound("对象不存在")
+        return {
+            "content_type": entry[1],
+            "content_length": len(entry[0]),
+            "metadata": metadata_map.get((config.bucket, key), {}),
+        }
+
     async def ping_bucket(config):
         return None
 
@@ -62,13 +92,17 @@ def fake_object_storage(
         return TEST_STORAGE
 
     monkeypatch.setattr(s3_media, "put_object", put_object)
+    monkeypatch.setattr(s3_media, "upload_fileobj", upload_fileobj)
+    monkeypatch.setattr(s3_media, "head_object", head_object)
     monkeypatch.setattr(s3_media, "delete_object", delete_object)
     monkeypatch.setattr(s3_media, "object_exists", object_exists)
     monkeypatch.setattr(s3_media, "presigned_get_url", presigned_get_url)
+    monkeypatch.setattr(s3_media, "presign_put_url", presign_put_url)
+    monkeypatch.setattr(s3_media, "presign_download_url", presign_download_url)
     monkeypatch.setattr(s3_media, "iter_object", iter_object)
     monkeypatch.setattr(s3_media, "ping_bucket", ping_bucket)
     monkeypatch.setattr(s3_media, "bucket_is_private", bucket_is_private)
-    for module in (app_profile, app_collaboration, health):
+    for module in (app_profile, app_collaboration, health, public_app, admin_app_releases):
         if hasattr(module, "get_storage_settings"):
             monkeypatch.setattr(module, "get_storage_settings", get_storage_settings)
     return objects

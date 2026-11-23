@@ -284,25 +284,41 @@ async def send_membership_activated_email(
     plan_name: str,
     expires_at: datetime,
     duration_days: int,
+    lifetime: bool = False,
 ) -> EmailOutbox:
     """会员开通回执：与短信模板 SMS_512671716 对齐的邮件版。"""
-    end_text = expires_at.astimezone(UTC).strftime("%Y-%m-%d")
+    end_text = "永久" if lifetime else expires_at.astimezone(UTC).strftime("%Y-%m-%d")
     subject = f"Anchor {plan_name} 会员已开通"
     text_body = (
-        f"你的 {plan_name} 会员已生效，本次开通 {duration_days} 天。\n"
-        f"有效期至 {end_text}。\n\n"
-        "到期后将自动恢复免费版，已创建的任务不会被删除。\n"
+        f"你的 {plan_name} 永久会员已生效，永久有效。\n\n"
+        "已解锁全部非 AI 高级功能。\n"
+        if lifetime
+        else (
+            f"你的 {plan_name} 会员已生效，本次开通 {duration_days} 天。\n"
+            f"有效期至 {end_text}。\n\n"
+            "到期后将自动恢复免费版，已创建的任务不会被删除。\n"
+        )
     )
     html_body = (
         '<div style="font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',sans-serif;'
         'max-width:560px;margin:0 auto;padding:24px;color:#16181d">'
         f'<h2 style="margin:0 0 12px;font-size:20px">{escape(plan_name)} 会员已开通</h2>'
         '<p style="margin:0 0 18px;color:#5f6470;line-height:1.6">'
-        f"你的会员已生效，本次开通 <strong>{duration_days}</strong> 天，"
-        f"有效期至 <strong>{end_text}</strong>。</p>"
-        '<p style="margin:0;color:#8a8f99;font-size:12px">'
-        "到期后将自动恢复免费版，已创建的任务不会被删除。</p>"
-        "</div>"
+        + (
+            "你的 Pro 永久会员已生效，<strong>永久有效</strong>。</p>"
+            if lifetime
+            else (
+                f"你的会员已生效，本次开通 <strong>{duration_days}</strong> 天，"
+                f"有效期至 <strong>{end_text}</strong>。</p>"
+            )
+        )
+        + '<p style="margin:0;color:#8a8f99;font-size:12px">'
+        + (
+            "已解锁全部非 AI 高级功能。</p>"
+            if lifetime
+            else "到期后将自动恢复免费版，已创建的任务不会被删除。</p>"
+        )
+        + "</div>"
     )
     return await _deliver_account_email(
         session,
@@ -314,6 +330,7 @@ async def send_membership_activated_email(
         template_key="membership.activated",
         template_data={
             "plan_name": plan_name,
+            "lifetime": lifetime,
             "expires_at": expires_at.isoformat(),
             "duration_days": duration_days,
         },
