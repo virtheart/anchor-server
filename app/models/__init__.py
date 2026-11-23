@@ -13,6 +13,12 @@ from app.models.membership import (
     MembershipRedemption,
     RedemptionCode,
 )
+from app.models.moderation import (
+    ContentReview,
+    ModerationAllowlist,
+    ModerationCall,
+    ModerationKeyword,
+)
 from app.models.notification import Notification
 from app.models.push import AppDeviceToken, PushCampaign
 from app.models.settings import AppSetting
@@ -36,11 +42,15 @@ __all__ = [
     "AppUserMembership",
     "AppUserProfile",
     "AppUserSession",
+    "ContentReview",
     "EmailOutbox",
     "FocusSession",
     "Habit",
     "HabitCheckIn",
     "MembershipRedemption",
+    "ModerationAllowlist",
+    "ModerationCall",
+    "ModerationKeyword",
     "Notification",
     "Project",
     "ProjectInvitation",

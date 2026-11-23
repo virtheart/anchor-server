@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, time
 from typing import Annotated, Literal
 from uuid import UUID
@@ -12,12 +13,20 @@ from app.api.app_schemas import AppUserOut
 from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.services import s3_media
-from app.services.avatars import avatar_object_key, avatar_url_for, save_avatar
+from app.services.avatars import (
+    AVATAR_VERSION_PATTERN,
+    avatar_object_key,
+    avatar_url_for,
+    legacy_avatar_object_key,
+    save_avatar,
+)
 from app.services.reminders import recompute_user_reminders, resolve_timezone
 from app.services.storage import require_storage
 from app.services.storage_settings import get_storage_settings
 
 router = APIRouter(prefix="/app", tags=["app-profile"])
+
+_AVATAR_VERSION_RE = re.compile(AVATAR_VERSION_PATTERN)
 
 Gender = Literal["male", "female", "other", "undisclosed"]
 EnergyPeak = Literal["morning", "afternoon", "evening"]
@@ -182,6 +191,7 @@ async def submit_onboarding(
         await recompute_user_reminders(db, auth.user.id, timezone=payload.timezone)
 
     auth.user.display_name = payload.nickname
+    auth.user.display_name_updated_at = datetime.now(UTC)
     await db.commit()
     return await load_me(db, auth.user)
 
@@ -230,6 +240,7 @@ async def update_profile(
     profile = await db.get(AppUserProfile, auth.user.id)
     if payload.display_name is not None:
         auth.user.display_name = payload.display_name
+        auth.user.display_name_updated_at = datetime.now(UTC)
 
     # 只改昵称时不需要引导档案；动了档案字段才要求先完成引导。
     profile_fields = payload.model_fields_set - {"display_name"}
@@ -348,9 +359,16 @@ async def upload_avatar(
     db: Annotated[AsyncSession, Depends(get_session)],
     file: Annotated[UploadFile, File()],
 ) -> AppMeOut:
+    """上传头像并直接生效。
+
+    图片目录新版本写在 `avatars/{user_id}/{version}`，切指针只改一行，
+    旧对象保留可回滚 —— 后续接入审核时，把这里改成「写审核单、不动 app_users」，
+    读取路径完全不用改。
+    """
     config = await get_storage_settings(db)
-    await save_avatar(config, auth.user.id, file)
-    auth.user.avatar_url = avatar_url_for(auth.user.id)
+    version, _, _ = await save_avatar(config, auth.user.id, file)
+    auth.user.avatar_version = version
+    auth.user.avatar_url = avatar_url_for(auth.user.id, version)
     await db.commit()
     return await load_me(db, auth.user)
 
@@ -359,18 +377,28 @@ async def upload_avatar(
 async def get_avatar(
     user_id: UUID,
     db: Annotated[AsyncSession, Depends(get_session)],
+    v: str | None = None,
 ) -> StreamingResponse:
     """头像由后端从私有桶流式转发。
 
     不走 307 跳转签名地址：签名地址依赖对象存储对外可达，且会过期，
     在私有桶/内网 endpoint/HTTP 场景下手机端经常加载失败。
+
+    `v` 是对象版本：合法 32 位 hex 就按它取，能命中客户端手里尚未过期的旧链接；
+    不合法（含版本化之前 12 位随机串的老链接）则忽略，回落到当前版本或老 key，
+    这样老用户的头像不会因为改造而 404。
     """
     user = await db.get(AppUser, user_id)
     if user is None or not user.avatar_url:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
     config = await get_storage_settings(db)
     require_storage(config)
-    key = avatar_object_key(config, user_id)
+    if v is not None and _AVATAR_VERSION_RE.fullmatch(v):
+        key = avatar_object_key(config, user_id, v)
+    elif user.avatar_version:
+        key = avatar_object_key(config, user_id, user.avatar_version)
+    else:
+        key = legacy_avatar_object_key(config, user_id)
     try:
         meta = await s3_media.head_object(config, key)
     except s3_media.ObjectNotFound as exc:

@@ -40,6 +40,12 @@ class AppUser(Base):
         String(80), nullable=False, server_default=text("'Anchor 用户'")
     )
     avatar_url: Mapped[str | None] = mapped_column(Text)
+    # 头像对象版本（32 位 hex）。对象 key 为 {prefix}/avatars/{id}/{avatar_version}。
+    # 为空表示仍是版本化之前的老对象 {prefix}/avatars/{id}/avatar，读取时回落。
+    # 审核期间这个值不变，通过后才切换，所以旧头像始终可见、可回滚。
+    avatar_version: Mapped[str | None] = mapped_column(String(32))
+    # 昵称最近一次审核通过并生效的时间；审核期间对外仍是旧名。
+    display_name_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default=text("'active'"))
     # standard / beta：内测分组才开放 AI 入口与 AI 点数商品。
     cohort: Mapped[str] = mapped_column(

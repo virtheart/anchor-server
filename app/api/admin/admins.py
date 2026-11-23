@@ -22,7 +22,7 @@ from app.services.audit import record_audit
 router = APIRouter(prefix="/admins", tags=["admin-admins"])
 
 _READERS = require_roles("superadmin", "admin")
-Role = Literal["superadmin", "admin", "support", "analyst"]
+Role = Literal["superadmin", "admin", "support", "analyst", "moderator"]
 AdminStatus = Literal["active", "disabled"]
 
 

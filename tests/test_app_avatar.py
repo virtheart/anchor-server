@@ -80,10 +80,12 @@ async def test_upload_and_fetch_avatar(
         files={"file": ("avatar.png", PNG_1PX, "image/png")},
     )
     assert response.status_code == 200, response.text
-    body = response.json()
-    url = body["user"]["avatar_url"]
+    url = response.json()["user"]["avatar_url"]
     assert url is not None
     assert url.startswith(f"/api/app/avatars/{user_id}?v=")
+    version = url.rsplit("v=", 1)[1]
+    # 版本号是 32 位 hex，路由按这个格式校验后再拼 key。
+    assert len(version) == 32 and all(c in "0123456789abcdef" for c in version)
 
     image = await client.get(url)
     assert image.status_code == 200
@@ -92,15 +94,16 @@ async def test_upload_and_fetch_avatar(
     assert image.headers["cache-control"] == "private, max-age=3600"
     assert image.headers["x-content-type-options"] == "nosniff"
 
-    key = f"anchor-test/avatars/{user_id}/avatar"
+    key = f"anchor-test/avatars/{user_id}/{version}"
     assert fake_object_storage[("anchor-test", key)] == (PNG_1PX, "image/png")
 
 
-async def test_replace_avatar_keeps_single_object(
+async def test_replace_avatar_keeps_both_versions(
     client: httpx.AsyncClient,
     account: tuple[UUID, dict[str, str]],
     fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
 ) -> None:
+    """换成新头像后旧对象必须还在 —— 审核期间要能继续对外显示旧图。"""
     user_id, headers = account
 
     first = await client.post(
@@ -119,16 +122,85 @@ async def test_replace_avatar_keeps_single_object(
     )
     assert second.status_code == 200, second.text
     second_url = second.json()["user"]["avatar_url"]
-    assert second_url.rsplit("v=", 1)[1] != first_version
+    second_version = second_url.rsplit("v=", 1)[1]
+    assert second_version != first_version
 
-    key = f"anchor-test/avatars/{user_id}/avatar"
-    assert fake_object_storage[("anchor-test", key)] == (JPEG_STUB, "image/jpeg")
-    assert len(fake_object_storage) == 1
+    # 两个版本各自独立存在，互不覆盖。
+    assert len(fake_object_storage) == 2
+    assert (
+        fake_object_storage[("anchor-test", f"anchor-test/avatars/{user_id}/{first_version}")][0]
+        == PNG_1PX
+    )
+    assert (
+        fake_object_storage[("anchor-test", f"anchor-test/avatars/{user_id}/{second_version}")][0]
+        == JPEG_STUB
+    )
 
+    # 当前指针指向新版本；旧链接按 v 仍可访问（客户端缓存里的老 URL 不会 404）。
     image = await client.get(second_url)
     assert image.status_code == 200
     assert image.content == JPEG_STUB
     assert image.headers["content-type"] == "image/jpeg"
+
+    stale = await client.get(first_url)
+    assert stale.status_code == 200
+    assert stale.content == PNG_1PX
+
+
+async def test_legacy_avatar_key_falls_back(
+    client: httpx.AsyncClient,
+    account: tuple[UUID, dict[str, str]],
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
+) -> None:
+    """版本化之前的老用户 avatar_version 为空，仍要从老的固定 key 取到头像。"""
+    user_id, _ = account
+    async with SessionLocal() as db:
+        user = await db.get(AppUser, user_id)
+        assert user is not None
+        user.avatar_url = f"/api/app/avatars/{user_id}?v=abcdef123456"
+        user.avatar_version = None
+        await db.commit()
+
+    fake_object_storage[("anchor-test", f"anchor-test/avatars/{user_id}/avatar")] = (
+        PNG_1PX,
+        "image/png",
+    )
+
+    # 老链接里的 v 是 12 位随机串，不匹配 32 位 hex，应被忽略而不是 404。
+    response = await client.get(f"/api/app/avatars/{user_id}?v=abcdef123456")
+    assert response.status_code == 200
+    assert response.content == PNG_1PX
+
+    # 不带 v 也一样。
+    response = await client.get(f"/api/app/avatars/{user_id}")
+    assert response.status_code == 200
+    assert response.content == PNG_1PX
+
+
+async def test_malformed_version_is_ignored(
+    client: httpx.AsyncClient,
+    account: tuple[UUID, dict[str, str]],
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
+) -> None:
+    """非法 v（含目录穿越载荷）不能被拼进对象 key。"""
+    user_id, headers = account
+    uploaded = await client.post(
+        "/api/app/profile/avatar",
+        headers=headers,
+        files={"file": ("avatar.png", PNG_1PX, "image/png")},
+    )
+    assert uploaded.status_code == 200
+    version = uploaded.json()["user"]["avatar_url"].rsplit("v=", 1)[1]
+
+    for bad in ("..%2F..%2Fsecret", "a" * 31, "A" * 32, "z" * 32):
+        response = await client.get(f"/api/app/avatars/{user_id}?v={bad}")
+        assert response.status_code == 200, bad
+        assert response.content == PNG_1PX
+
+    # 只有合法版本号才会被用作 key，存储里没有多出别的对象。
+    assert list(fake_object_storage) == [
+        ("anchor-test", f"anchor-test/avatars/{user_id}/{version}")
+    ]
 
 
 async def test_upload_rejects_non_image(
