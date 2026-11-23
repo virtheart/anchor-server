@@ -421,3 +421,39 @@ async def test_poll_blocks_on_high_risk(
             await db.execute(select(ContentReview).where(ContentReview.app_user_id == user_id))
         ).scalars().one()
         assert review.status == "rejected"
+
+
+async def test_name_change_degrades_when_storage_unavailable(
+    account: tuple[UUID, dict[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """对象存储不可用时改名不能 500：降级转人工，昵称保持旧值。"""
+    user_id, _ = account
+    await _configure(
+        manual_enabled=True,
+        aliyun_access_key_id="AKID",
+        aliyun_access_key_secret="SECRET",
+    )
+
+    from fastapi import HTTPException, status as http_status
+
+    def broken(_session):
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail="对象存储未配置"
+        )
+
+    monkeypatch.setattr(
+        "app.services.storage_settings.get_storage_settings", broken
+    )
+
+    async with SessionLocal() as db:
+        user = await db.get(AppUser, user_id)
+        config = await get_moderation_settings(db)
+        outcome = await orchestrator.submit_display_name(
+            db, user=user, new_name="没图也能改名", ip=None, config=config
+        )
+        assert outcome.status == "pending"
+        assert outcome.stage == "manual"
+        review = (
+            await db.execute(select(ContentReview).where(ContentReview.app_user_id == user_id))
+        ).scalars().one()
+        assert review.aliyun_result == {"skipped": "image_unavailable"}

@@ -221,7 +221,6 @@ async def submit_display_name(
         user=user,
         config=config,
         text=new_name,
-        image_urls=await _images_for_review(db, user=user, pending_version=None),
     )
     outcome.quota_limit = state.limit
     outcome.quota_used = state.used + 1
@@ -263,10 +262,8 @@ async def submit_avatar(
         user=user,
         config=config,
         text=user.display_name,
-        image_urls=await _images_for_review(
-            db, user=user, storage=storage, pending_version=version
-        ),
         storage=storage,
+        pending_version=version,
     )
     outcome.quota_limit = state.limit
     outcome.quota_used = state.used + 1
@@ -357,13 +354,24 @@ async def _advance(
     user: AppUser,
     config: ModerationSettings,
     text: str,
-    image_urls: list[str],
     storage: StorageSettings | None = None,
+    pending_version: str | None = None,
 ) -> SubmitOutcome:
     _, aliyun_on, manual_on = config.effective_stages
 
     if aliyun_on:
         skipped = await _aliyun_skip_reason(db, config, storage)
+        image_urls: list[str] = []
+        if skipped is None:
+            # 配图拿不到（存储没配、内网地址、占位图上传失败）绝不能 500，
+            # 改名本身不该依赖对象存储可用；降级转人工即可。
+            try:
+                image_urls = await _images_for_review(
+                    db, user=user, storage=storage, pending_version=pending_version
+                )
+            except Exception as exc:  # noqa: BLE001 - 降级路径要兜住所有异常
+                logger.warning("审核配图获取失败 review=%s: %s", review.id, exc)
+                skipped = "image_unavailable"
         if skipped is None:
             submitted = await _submit_to_aliyun(
                 db, review=review, user=user, config=config, text=text, image_urls=image_urls
