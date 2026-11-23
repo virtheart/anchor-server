@@ -70,6 +70,7 @@ async def test_upload_avatar_requires_auth(client: httpx.AsyncClient) -> None:
 async def test_upload_and_fetch_avatar(
     client: httpx.AsyncClient,
     account: tuple[UUID, dict[str, str]],
+    moderation_off: None,
     fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
 ) -> None:
     user_id, headers = account
@@ -91,7 +92,8 @@ async def test_upload_and_fetch_avatar(
     assert image.status_code == 200
     assert image.content == PNG_1PX
     assert image.headers["content-type"] == "image/png"
-    assert image.headers["cache-control"] == "private, max-age=3600"
+    # 版本化 key 的内容永不改变，用强缓存；换头像只会换 URL 上的 v，不会命中旧缓存。
+    assert image.headers["cache-control"] == "private, max-age=31536000, immutable"
     assert image.headers["x-content-type-options"] == "nosniff"
 
     key = f"anchor-test/avatars/{user_id}/{version}"
@@ -101,6 +103,7 @@ async def test_upload_and_fetch_avatar(
 async def test_replace_avatar_keeps_both_versions(
     client: httpx.AsyncClient,
     account: tuple[UUID, dict[str, str]],
+    moderation_off: None,
     fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
 ) -> None:
     """换成新头像后旧对象必须还在 —— 审核期间要能继续对外显示旧图。"""
@@ -180,6 +183,7 @@ async def test_legacy_avatar_key_falls_back(
 async def test_malformed_version_is_ignored(
     client: httpx.AsyncClient,
     account: tuple[UUID, dict[str, str]],
+    moderation_off: None,
     fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
 ) -> None:
     """非法 v（含目录穿越载荷）不能被拼进对象 key。"""

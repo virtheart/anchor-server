@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import signal
@@ -24,11 +25,15 @@ from app.core.rabbit import declare_job_queues
 from app.models.task import Project, Task
 from app.services import push as push_service
 from app.services import search as search_service
+from app.services.moderation import orchestrator as moderation_ops
+from app.services.moderation.settings import get_moderation_settings
 
 logger = logging.getLogger(__name__)
 
 RECONNECT_SECONDS = 5.0
 BOOTSTRAP_RETRY_SECONDS = 5.0
+# 审核结果轮询间隔。阿里云要求提交后至少等 30 秒再查，扫得太勤没意义。
+MODERATION_POLL_SECONDS = 10.0
 
 
 def _uuid(payload: dict[str, Any], key: str) -> UUID:
@@ -109,6 +114,29 @@ async def bootstrap_indexes() -> None:
             await asyncio.sleep(BOOTSTRAP_RETRY_SECONDS)
 
 
+async def moderation_loop(stop_event: asyncio.Event) -> None:
+    """周期扫描等待阿里云结果的审核单。
+
+    独立协程而不是延时队列：worker 重启后延时队列里的任务会丢，
+    而「扫描数据库 + 时间条件」天然可恢复，漏一次下一轮就补上。
+    """
+    while not stop_event.is_set():
+        try:
+            async with SessionLocal() as db:
+                config = await get_moderation_settings(db)
+                handled = await moderation_ops.poll_pending(db, config)
+                if handled:
+                    logger.info("审核轮询处理 %s 条", handled)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("审核轮询失败")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=MODERATION_POLL_SECONDS)
+        except TimeoutError:
+            continue
+
+
 async def _consume_once(stop_event: asyncio.Event) -> None:
     connection = await aio_pika.connect_robust(settings.rabbitmq_url, timeout=10)
     try:
@@ -127,19 +155,25 @@ async def run_worker(stop_event: asyncio.Event) -> None:
     configure_logging()
     logger.info("Anchor worker 启动")
     await bootstrap_indexes()
-    while not stop_event.is_set():
-        try:
-            await _consume_once(stop_event)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("队列连接断开，%s 秒后重连：%s", RECONNECT_SECONDS, exc)
+    poller = asyncio.create_task(moderation_loop(stop_event))
+    try:
+        while not stop_event.is_set():
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=RECONNECT_SECONDS)
-            except TimeoutError:
-                continue
-    await engine.dispose()
-    logger.info("Anchor worker 已停止")
+                await _consume_once(stop_event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("队列连接断开，%s 秒后重连：%s", RECONNECT_SECONDS, exc)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=RECONNECT_SECONDS)
+                except TimeoutError:
+                    continue
+    finally:
+        poller.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await poller
+        await engine.dispose()
+        logger.info("Anchor worker 已停止")
 
 
 async def main() -> None:

@@ -3,23 +3,25 @@ from datetime import UTC, datetime, time
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.app_dependencies import AppAuth, get_current_app_auth
 from app.api.app_schemas import AppUserOut
+from app.api.request_meta import get_client_ip
 from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.services import s3_media
 from app.services.avatars import (
     AVATAR_VERSION_PATTERN,
     avatar_object_key,
-    avatar_url_for,
     legacy_avatar_object_key,
-    save_avatar,
 )
+from app.services.moderation import orchestrator as moderation_ops
+from app.services.moderation.quota import CN_TZ, quota_state
+from app.services.moderation.settings import get_moderation_settings
 from app.services.reminders import recompute_user_reminders, resolve_timezone
 from app.services.storage import require_storage
 from app.services.storage_settings import get_storage_settings
@@ -132,28 +134,76 @@ class AppProfileOut(BaseModel):
         )
 
 
+class PendingReviewOut(BaseModel):
+    """审核中的变更。期间 `user.display_name` / `user.avatar_url` 仍是旧值。"""
+
+    id: UUID
+    target: str
+    stage: str
+    submitted_at: datetime
+
+
+class ModerationQuotaOut(BaseModel):
+    target: str
+    limit: int
+    used: int
+    remaining: int | None
+    resets_at: datetime
+
+
 class AppMeOut(BaseModel):
     user: AppUserOut
     has_password: bool
     profile: AppProfileOut | None
     onboarding_completed: bool
     onboarding_version: int
+    pending_reviews: list[PendingReviewOut] = Field(default_factory=list)
+    moderation_quota: list[ModerationQuotaOut] = Field(default_factory=list)
 
 
 async def load_me(db: AsyncSession, user: AppUser) -> AppMeOut:
     profile = await db.get(AppUserProfile, user.id)
+    config = await get_moderation_settings(db)
+    pending: list[PendingReviewOut] = []
+    quotas: list[ModerationQuotaOut] = []
+    if config.enabled:
+        for review in await moderation_ops.pending_reviews(db, user.id):
+            pending.append(
+                PendingReviewOut(
+                    id=review.id,
+                    target=review.target,
+                    stage=review.stage,
+                    submitted_at=review.created_at,
+                )
+            )
+        for target in ("display_name", "avatar"):
+            state = await quota_state(
+                db, app_user_id=user.id, target=target, config=config
+            )
+            quotas.append(
+                ModerationQuotaOut(
+                    target=target,
+                    limit=state.limit,
+                    used=state.used,
+                    remaining=state.remaining,
+                    resets_at=state.resets_at,
+                )
+            )
     return AppMeOut(
         user=AppUserOut.model_validate(user),
         has_password=bool(user.password_hash),
         profile=AppProfileOut.from_model(profile) if profile else None,
         onboarding_completed=bool(profile and profile.onboarding_completed_at),
         onboarding_version=profile.onboarding_version if profile else 1,
+        pending_reviews=pending,
+        moderation_quota=quotas,
     )
 
 
 @router.put("/onboarding", response_model=AppMeOut)
 async def submit_onboarding(
     payload: OnboardingRequest,
+    request: Request,
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> AppMeOut:
@@ -190,9 +240,23 @@ async def submit_onboarding(
     if previous_timezone != payload.timezone:
         await recompute_user_reminders(db, auth.user.id, timezone=payload.timezone)
 
-    auth.user.display_name = payload.nickname
-    auth.user.display_name_updated_at = datetime.now(UTC)
-    await db.commit()
+    # 引导阶段也要过审：注册时填违规昵称正是最需要拦的入口。
+    # 审核中 profile 仍然保存，用户看到的是旧昵称 + 一条待审提示。
+    if payload.nickname != auth.user.display_name:
+        try:
+            await moderation_ops.submit_display_name(
+                db,
+                user=auth.user,
+                new_name=payload.nickname,
+                ip=get_client_ip(request),
+                config=await get_moderation_settings(db),
+            )
+        except moderation_ops.ModerationRejected as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=exc.detail
+            ) from exc
+    else:
+        await db.commit()
     return await load_me(db, auth.user)
 
 
@@ -231,22 +295,56 @@ class ProfileUpdate(BaseModel):
         return self
 
 
+async def _apply_display_name(
+    db: AsyncSession,
+    request: Request,
+    user: AppUser,
+    display_name: str | None,
+) -> None:
+    """昵称变更一律走审核；没提交或没变化就直接落库。
+
+    审核中不会写 `user.display_name`，所以接口返回的仍是旧昵称，
+    客户端靠 `pending_reviews` 展示「审核中」。
+    """
+    if display_name is None or display_name == user.display_name:
+        await db.commit()
+        return
+    try:
+        await moderation_ops.submit_display_name(
+            db,
+            user=user,
+            new_name=display_name,
+            ip=get_client_ip(request),
+            config=await get_moderation_settings(db),
+        )
+    except moderation_ops.ModerationRejected as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=exc.detail
+        ) from exc
+    except moderation_ops.QuotaExceeded as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "本月昵称修改次数已用完，"
+                f"{exc.resets_at.astimezone(CN_TZ):%m月%d日} 恢复"
+            ),
+        ) from exc
+
+
 @router.patch("/profile", response_model=AppMeOut)
 async def update_profile(
     payload: ProfileUpdate,
+    request: Request,
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> AppMeOut:
     profile = await db.get(AppUserProfile, auth.user.id)
-    if payload.display_name is not None:
-        auth.user.display_name = payload.display_name
-        auth.user.display_name_updated_at = datetime.now(UTC)
 
     # 只改昵称时不需要引导档案；动了档案字段才要求先完成引导。
     profile_fields = payload.model_fields_set - {"display_name"}
     if profile is None:
         if not profile_fields:
-            await db.commit()
+            await _apply_display_name(db, request, auth.user, payload.display_name)
             return await load_me(db, auth.user)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="请先完成引导再修改资料")
 
@@ -275,7 +373,7 @@ async def update_profile(
     if profile.timezone != previous_timezone:
         await recompute_user_reminders(db, auth.user.id, timezone=profile.timezone)
 
-    await db.commit()
+    await _apply_display_name(db, request, auth.user, payload.display_name)
     return await load_me(db, auth.user)
 
 
@@ -355,21 +453,39 @@ async def update_notification_settings(
 
 @router.post("/profile/avatar", response_model=AppMeOut)
 async def upload_avatar(
+    request: Request,
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
     file: Annotated[UploadFile, File()],
 ) -> AppMeOut:
-    """上传头像并直接生效。
+    """上传头像。
 
-    图片目录新版本写在 `avatars/{user_id}/{version}`，切指针只改一行，
-    旧对象保留可回滚 —— 后续接入审核时，把这里改成「写审核单、不动 app_users」，
-    读取路径完全不用改。
+    图片按版本写到 `avatars/{user_id}/{version}`，审核通过才切指针，
+    所以审核期间、以及被拒之后，用户看到的都还是旧头像。
     """
-    config = await get_storage_settings(db)
-    version, _, _ = await save_avatar(config, auth.user.id, file)
-    auth.user.avatar_version = version
-    auth.user.avatar_url = avatar_url_for(auth.user.id, version)
-    await db.commit()
+    storage = await get_storage_settings(db)
+    config = await get_moderation_settings(db)
+    try:
+        await moderation_ops.submit_avatar(
+            db,
+            user=auth.user,
+            upload=file,
+            storage=storage,
+            ip=get_client_ip(request),
+            config=config,
+        )
+    except moderation_ops.QuotaExceeded as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                f"本月头像只能修改 {exc.limit} 次，"
+                f"{exc.resets_at.astimezone(CN_TZ):%m月%d日} 恢复"
+            ),
+        ) from exc
+    except moderation_ops.ModerationRejected as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=exc.detail
+        ) from exc
     return await load_me(db, auth.user)
 
 
@@ -409,12 +525,18 @@ async def get_avatar(
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY, detail="头像读取失败，请稍后重试"
         ) from exc
+    # 版本化 key 的内容永不改变，可以强缓存；老 key 仍可能被替换，保持短缓存。
+    versioned = bool(v and _AVATAR_VERSION_RE.fullmatch(v)) or bool(user.avatar_version)
     return StreamingResponse(
         s3_media.iter_object(config, key),
         media_type=str(meta["content_type"]),
         headers={
             "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": (
+                "private, max-age=31536000, immutable"
+                if versioned
+                else "private, max-age=3600"
+            ),
             "Content-Length": str(meta["content_length"]),
         },
     )

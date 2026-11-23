@@ -6,8 +6,12 @@ from pydantic import SecretStr
 
 from app.api import app_collaboration, app_profile, health, public_app
 from app.api.admin import app_releases as admin_app_releases
+from sqlalchemy import delete
+
 from app.core.config import settings
+from app.core.db import SessionLocal
 from app.main import app
+from app.models.settings import AppSetting
 from app.services import s3_media
 from app.services.storage_settings import StorageSettings
 
@@ -119,6 +123,32 @@ def _disable_outbound_email(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _disable_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "rate_limit_enabled", False)
+
+
+@pytest.fixture
+async def moderation_off() -> AsyncIterator[None]:
+    """关闭内容审核，让「改名 / 换头像立即生效」的老用例继续验证基本能力。
+
+    审核链路本身由 tests/test_moderation.py 覆盖，这里不复测。
+    """
+    from app.services.moderation.settings import (
+        ModerationSettingsUpdate,
+        save_moderation_settings,
+    )
+
+    async with SessionLocal() as db:
+        await save_moderation_settings(
+            db, ModerationSettingsUpdate(enabled=False), updated_by=None
+        )
+        await db.commit()
+    try:
+        yield
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(
+                delete(AppSetting).where(AppSetting.group_name == "moderation")
+            )
+            await db.commit()
 
 
 @pytest.fixture

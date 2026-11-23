@@ -160,7 +160,9 @@ async def test_patch_profile_rejects_empty_and_duplicate_focus_areas(
 
 
 async def test_patch_profile_updates_display_name(
-    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
+    client: httpx.AsyncClient,
+    account: tuple[UUID, dict[str, str]],
+    moderation_off: None,
 ) -> None:
     _, headers = account
     response = await client.patch(
@@ -187,6 +189,7 @@ async def test_patch_profile_updates_display_name(
 
 async def test_patch_display_name_allowed_before_onboarding(
     client: httpx.AsyncClient,
+    moderation_off: None,
 ) -> None:
     user_id, headers = await _create_user(with_profile=False)
     try:

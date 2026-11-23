@@ -16,6 +16,7 @@ from app.api.admin import (
     free_limits_settings,
     membership,
     metrics,
+    moderation,
     oauth_settings,
     overview,
     push,
@@ -52,3 +53,4 @@ router.include_router(search_ops.router)
 router.include_router(assistant_usage.router)
 router.include_router(overview.router)
 router.include_router(metrics.router)
+router.include_router(moderation.router)
