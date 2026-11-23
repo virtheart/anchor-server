@@ -274,7 +274,8 @@ async def test_manual_approve_notifies_user(account: tuple[UUID, dict[str, str]]
         assert "通过昵称" in note.body
 
 
-async def test_avatar_monthly_limit_blocks_fourth_upload(    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
+async def test_avatar_monthly_limit_blocks_fourth_upload(
+    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
 ) -> None:
     await _configure(avatar_monthly_limit=3, aliyun_enabled=False, manual_enabled=False)
     headers = account[1]
@@ -641,3 +642,116 @@ def test_probe_error_is_not_mistaken_for_auth_failure() -> None:
     assert _classify_probe_error("Forbidden.ServiceNotOpen") == "service"
     assert _classify_probe_error("Service not activated") == "service"
     assert _classify_probe_error("task not exist") == "other"
+
+
+# --------------------------------------------------------------------------- #
+# 后台队列：阶段快照与按用户过滤
+# --------------------------------------------------------------------------- #
+
+
+async def test_review_keeps_keyword_stage_snapshot(
+    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
+) -> None:
+    """本地规则这一步的结果要落库，否则后台只看得到阿里云和人工两步。"""
+    user_id, headers = account
+    await _configure(aliyun_enabled=False, manual_enabled=True)
+    # 用生僻词，避免和已导入的 6 万条词库撞唯一索引。
+    word = "龘靐"
+    async with SessionLocal() as db:
+        db.add(
+            ModerationKeyword(
+                word=word,
+                normalized=normalize(word),
+                category="custom",
+                level="review",
+                gap=2,
+                source="custom",
+            )
+        )
+        await db.commit()
+
+    response = await client.patch(
+        "/api/app/profile", json={"display_name": "龘的靐"}, headers=headers
+    )
+    assert response.status_code == 200
+
+    async with SessionLocal() as db:
+        review = (
+            await db.execute(select(ContentReview).where(ContentReview.app_user_id == user_id))
+        ).scalars().one()
+    snapshot = review.keyword_result or {}
+    assert snapshot["verdict"] == "review"
+    assert snapshot["hits"][0]["word"] == word
+    assert snapshot["hits"][0]["mode"] == "gap"
+
+
+async def test_review_queue_filters_by_user(
+    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
+) -> None:
+    """用户详情要按用户拉审核历史，队列接口必须支持 app_user_id。"""
+    from app.api.admin import moderation as moderation_api
+    from app.core.config import settings
+    from app.core.security import (
+        generate_csrf_token,
+        generate_session_token,
+        hash_password,
+        hash_session_token,
+    )
+    from app.models.admin import AdminSession, AdminUser
+
+    user_id, _headers = account
+    other_id, _other_headers = await _create_user()
+    await _configure(aliyun_enabled=False, manual_enabled=True)
+
+    async with SessionLocal() as db:
+        for target_user, text in ((user_id, "新昵称甲"), (other_id, "新昵称乙")):
+            db.add(
+                ContentReview(
+                    app_user_id=target_user,
+                    target="display_name",
+                    status="pending",
+                    stage="manual",
+                    payload={"text": text},
+                    baseline={"text": "原昵称"},
+                )
+            )
+        token = generate_session_token()
+        csrf = generate_csrf_token()
+        admin_user = AdminUser(
+            email=f"moderation-admin-{uuid4().hex}@example.com",
+            password_hash=hash_password("AdminTestPass!2026"),
+            display_name="审核管理员",
+            role="moderator",
+        )
+        db.add(admin_user)
+        await db.flush()
+        db.add(
+            AdminSession(
+                admin_user_id=admin_user.id,
+                token_hash=hash_session_token(token),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+        await db.commit()
+        admin_id = admin_user.id
+
+    client.cookies.set(settings.admin_session_cookie_name, token)
+    client.cookies.set(settings.admin_csrf_cookie_name, csrf)
+    try:
+        response = await client.get(
+            "/api/admin/moderation/reviews",
+            params={"status": "all", "app_user_id": str(user_id)},
+        )
+        assert response.status_code == 200, response.text
+        items = response.json()["items"]
+        assert [item["app_user_id"] for item in items] == [str(user_id)]
+        assert items[0]["keyword_result"] is None  # 这条是直接造的数据，没跑规则
+    finally:
+        async with SessionLocal() as db:
+            from sqlalchemy import delete as sql_delete
+
+            await db.execute(sql_delete(ContentReview).where(ContentReview.app_user_id == other_id))
+            await db.execute(sql_delete(AppUser).where(AppUser.id == other_id))
+            await db.execute(sql_delete(AdminUser).where(AdminUser.id == admin_id))
+            await db.commit()
+    assert moderation_api.REVIEW_ROLES  # 防止未使用导入被 lint 清掉

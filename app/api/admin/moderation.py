@@ -24,6 +24,7 @@ from app.api.admin.dependencies import (
     require_roles,
 )
 from app.core.db import get_session
+from app.models.admin import AdminUser
 from app.models.app_user import AppUser
 from app.models.moderation import (
     ContentReview,
@@ -257,6 +258,7 @@ class ReviewItem(BaseModel):
     created_at: datetime
     decided_at: datetime | None
     manual_result: dict[str, Any] | None
+    reviewer_email: str | None = None
 
 
 class ReviewPage(BaseModel):
@@ -271,6 +273,7 @@ async def list_reviews(
     status_filter: str = Query("pending", alias="status"),
     target: str | None = None,
     stage: str | None = None,
+    app_user_id: UUID | None = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ) -> ReviewPage:
@@ -287,6 +290,9 @@ async def list_reviews(
     if stage:
         statement = statement.where(ContentReview.stage == stage)
         counter = counter.where(ContentReview.stage == stage)
+    if app_user_id:
+        statement = statement.where(ContentReview.app_user_id == app_user_id)
+        counter = counter.where(ContentReview.app_user_id == app_user_id)
 
     total = int((await db.execute(counter)).scalar_one())
     rows = (
@@ -295,8 +301,35 @@ async def list_reviews(
         )
     ).all()
 
+    # 人工结论里只存了 reviewer_id，列表要显示是谁审的，这里一次性补邮箱。
+    reviewer_ids: set[UUID] = set()
+    for review, _user in rows:
+        raw = (review.manual_result or {}).get("reviewer_id")
+        if isinstance(raw, str):
+            try:
+                reviewer_ids.add(UUID(raw))
+            except ValueError:
+                continue
+    reviewer_emails: dict[UUID, str] = {}
+    if reviewer_ids:
+        reviewer_emails = {
+            admin.id: admin.email
+            for admin in (
+                await db.execute(
+                    select(AdminUser).where(AdminUser.id.in_(reviewer_ids))
+                )
+            ).scalars()
+        }
+
     items = []
     for review, user in rows:
+        raw_reviewer = (review.manual_result or {}).get("reviewer_id")
+        reviewer_email: str | None = None
+        if isinstance(raw_reviewer, str):
+            try:
+                reviewer_email = reviewer_emails.get(UUID(raw_reviewer))
+            except ValueError:
+                reviewer_email = None
         items.append(
             ReviewItem(
                 id=review.id,
@@ -314,6 +347,7 @@ async def list_reviews(
                 created_at=review.created_at,
                 decided_at=review.decided_at,
                 manual_result=review.manual_result,
+                reviewer_email=reviewer_email,
             )
         )
     return ReviewPage(total=total, items=items)
@@ -388,6 +422,7 @@ async def decide_review(
         created_at=review.created_at,
         decided_at=review.decided_at,
         manual_result=review.manual_result,
+        reviewer_email=auth.admin.email,
     )
 
 

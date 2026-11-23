@@ -42,7 +42,7 @@ from app.services.avatars import (
     save_avatar,
 )
 from app.services.moderation import aliyun, quota
-from app.services.moderation.keywords import KeywordSpec, evaluate_text
+from app.services.moderation.keywords import KeywordSpec, TextEvaluation, evaluate_text
 from app.services.moderation.placeholder import placeholder_url
 from app.services.moderation.settings import ModerationSettings
 from app.services.storage_settings import StorageSettings
@@ -247,12 +247,14 @@ async def submit_display_name(
         return SubmitOutcome(status="applied", target=TARGET_DISPLAY_NAME, message="昵称已更新")
 
     # 阶段 1 放在限额之前：本地拦下的提交既不花钱也不该占额度。
+    keyword_result: dict[str, Any] | None = None
     if keyword_on:
         evaluation = evaluate_text(
             new_name,
             await load_keyword_specs(db),
             await load_allowlist(db),
         )
+        keyword_result = _keyword_snapshot(evaluation)
         if evaluation.blocked and config.keyword_block_action == "reject":
             reason = "昵称包含违规内容"
             notes = await _notify_rejected(
@@ -261,6 +263,8 @@ async def submit_display_name(
             await db.commit()
             await notifications.publish_notifications(db, notes)
             raise ModerationRejected(reason)
+    else:
+        keyword_result = {"skipped": "disabled"}
 
     state = await _enforce_quota(db, user=user, target=TARGET_DISPLAY_NAME, config=config)
     review = await _create_review(
@@ -270,6 +274,7 @@ async def submit_display_name(
         payload={"text": new_name},
         baseline={"text": user.display_name},
         ip=ip,
+        keyword_result=keyword_result,
     )
     outcome = await _advance(
         db,
@@ -311,6 +316,8 @@ async def submit_avatar(
             "url": user.avatar_url,
         },
         ip=ip,
+        # 头像不经过本地文本词库，明确记一笔，后台一眼能看出这一步「没执行」而不是「没通过」。
+        keyword_result={"skipped": "avatar"},
     )
     outcome = await _advance(
         db,
@@ -332,6 +339,37 @@ def _activate_avatar(user: AppUser, version: str) -> None:
     user.avatar_url = avatar_url_for(user.id, version)
 
 
+def _keyword_snapshot(evaluation: TextEvaluation) -> dict[str, Any]:
+    """把本地规则这一步的结果压成可展示的快照。
+
+    后台要能看出「第一步是过了、还是命中了 review 级词但继续送审」，
+    否则待处理单子上只有阿里云和人工，第一步永远是空白。
+    """
+    return {
+        "verdict": evaluation.verdict,
+        "hits": [
+            {
+                "word": hit.word,
+                "category": hit.category,
+                "level": hit.level,
+                "mode": hit.mode,
+                "matched": hit.matched,
+            }
+            for hit in evaluation.hits[:10]
+        ],
+        "rules": [
+            {
+                "rule": rule.rule,
+                "category": rule.category,
+                "level": rule.level,
+                "matched": rule.matched,
+            }
+            for rule in evaluation.rule_hits[:5]
+        ],
+        "allowlisted": list(evaluation.allowlisted[:5]),
+    }
+
+
 async def _create_review(
     db: AsyncSession,
     *,
@@ -340,6 +378,7 @@ async def _create_review(
     payload: dict[str, Any],
     baseline: dict[str, Any],
     ip: str | None,
+    keyword_result: dict[str, Any] | None = None,
 ) -> ContentReview:
     """建单。同一用户同一目标只允许一条 pending，旧单先作废。"""
     existing = await current_pending(db, user.id, target)
@@ -356,6 +395,7 @@ async def _create_review(
         stage="keyword",
         payload=payload,
         baseline=baseline,
+        keyword_result=keyword_result,
         submit_ip=ip,
     )
     db.add(review)
