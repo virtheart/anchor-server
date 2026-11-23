@@ -213,6 +213,9 @@ class ModerationSettingsView(BaseModel):
     budget_pass_ratio: int
     budget_exceed_action: BudgetAction
     keyword_block_action: KeywordBlockAction
+    manual_reminder_enabled: bool
+    manual_reminder_reviewer_minutes: int
+    manual_reminder_escalation_minutes: int
     secret_set: bool
     aliyun_configured: bool
     updated_at: datetime | None

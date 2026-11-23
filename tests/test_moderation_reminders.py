@@ -20,6 +20,7 @@ from app.services.moderation import reminders
 from app.services.moderation.settings import (
     ModerationSettings,
     ModerationSettingsUpdate,
+    ModerationSettingsView,
 )
 
 
@@ -335,3 +336,16 @@ def test_settings_validate_escalation_after_reviewer() -> None:
             manual_reminder_reviewer_minutes=30,
             manual_reminder_escalation_minutes=15,
         )
+
+
+def test_settings_view_keeps_reminder_fields() -> None:
+    """后台读接口必须回传提醒配置，否则设置页拿不到当前值，保存时会被重置成默认。"""
+    config = ModerationSettings(
+        manual_reminder_enabled=False,
+        manual_reminder_reviewer_minutes=20,
+        manual_reminder_escalation_minutes=45,
+    )
+    view = ModerationSettingsView.from_config(config, updated_at=None)
+    assert view.manual_reminder_enabled is False
+    assert view.manual_reminder_reviewer_minutes == 20
+    assert view.manual_reminder_escalation_minutes == 45
