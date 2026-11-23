@@ -311,3 +311,77 @@ async def test_direct_upload_requires_csrf(
         "/api/admin/app-releases/presign", json=_direct_payload()
     )
     assert response.status_code == 403
+
+
+async def test_direct_upload_parses_version_when_blank(
+    client: httpx.AsyncClient,
+    admin: AdminContext,
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import app_releases
+
+    async def fake_resolve(config, storage_key, platform, file_name):
+        return "9.9.9", 999999
+
+    monkeypatch.setattr(app_releases, "_resolve_version_from_storage", fake_resolve)
+    payload = _direct_payload(version_name=None, build_number=None)
+    presign = await client.post(
+        "/api/admin/app-releases/presign",
+        headers={"X-CSRF-Token": admin.csrf_token},
+        json=payload,
+    )
+    assert presign.status_code == 200, presign.text
+    key = presign.json()["storage_key"]
+    assert "/pending-" in key
+
+    fake_object_storage[("anchor-test", key)] = (
+        APK_BYTES,
+        "application/vnd.android.package-archive",
+    )
+    complete = await client.post(
+        "/api/admin/app-releases/complete",
+        headers={"X-CSRF-Token": admin.csrf_token},
+        json={**payload, "storage_key": key, "published": True},
+    )
+    assert complete.status_code == 200, complete.text
+    item = complete.json()
+    assert item["version_label"] == "9.9.9+999999"
+    assert item["published"] is True
+
+
+async def test_direct_upload_parse_failure_reports_error(
+    client: httpx.AsyncClient,
+    admin: AdminContext,
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException, status
+
+    from app.services import app_releases
+
+    async def failing(config, storage_key, platform, file_name):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="无法从安装包解析版本号（损坏），请手动填写",
+        )
+
+    monkeypatch.setattr(app_releases, "_resolve_version_from_storage", failing)
+    payload = _direct_payload(version_name=None, build_number=None)
+    presign = await client.post(
+        "/api/admin/app-releases/presign",
+        headers={"X-CSRF-Token": admin.csrf_token},
+        json=payload,
+    )
+    key = presign.json()["storage_key"]
+    fake_object_storage[("anchor-test", key)] = (
+        APK_BYTES,
+        "application/vnd.android.package-archive",
+    )
+    complete = await client.post(
+        "/api/admin/app-releases/complete",
+        headers={"X-CSRF-Token": admin.csrf_token},
+        json={**payload, "storage_key": key},
+    )
+    assert complete.status_code == 400
+    assert "解析版本号" in complete.json()["detail"]

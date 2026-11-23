@@ -67,8 +67,8 @@ class ReleaseUpdate(BaseModel):
 
 class DirectUploadRequest(BaseModel):
     platform: str = "android"
-    version_name: str
-    build_number: int
+    version_name: str | None = None
+    build_number: int | None = None
     file_name: str
     size_bytes: int
     sha256: str

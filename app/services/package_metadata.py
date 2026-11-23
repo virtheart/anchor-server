@@ -180,21 +180,30 @@ def _parse_ipa(archive: zipfile.ZipFile) -> PackageMetadata:
     )
 
 
-async def parse_package(upload: UploadFile, platform: str) -> PackageMetadata:
-    """读取安装包清单，返回解析到的版本信息。"""
-    suffix = Path(upload.filename or "").suffix.lower()
+def parse_stream(fileobj, filename: str, platform: str) -> PackageMetadata:
+    """从可 seek 的二进制流解析安装包版本信息（对象存储登记阶段复用）。"""
+    suffix = Path(filename).suffix.lower()
     expected = ".apk" if platform == "android" else ".ipa"
     if suffix != expected:
         raise PackageMetadataError(
             "Android 版本请上传 .apk 文件" if platform == "android" else "iOS 版本请上传 .ipa 文件"
         )
-    await upload.seek(0)
+    fileobj.seek(0)
     try:
-        with zipfile.ZipFile(upload.file) as archive:
+        with zipfile.ZipFile(fileobj) as archive:
             if platform == "android":
                 return _parse_apk(archive)
             return _parse_ipa(archive)
     except zipfile.BadZipFile as exc:
         raise PackageMetadataError("安装包不是有效的 APK / IPA 文件") from exc
+    finally:
+        fileobj.seek(0)
+
+
+async def parse_package(upload: UploadFile, platform: str) -> PackageMetadata:
+    """读取安装包清单，返回解析到的版本信息。"""
+    await upload.seek(0)
+    try:
+        return parse_stream(upload.file, upload.filename or "", platform)
     finally:
         await upload.seek(0)

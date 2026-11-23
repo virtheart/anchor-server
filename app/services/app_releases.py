@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -43,16 +44,21 @@ def _validate_target(
     platform: str, version_name: str, build_number: int, file_name: str
 ) -> tuple[str, str, str, str]:
     """校验平台、版本、后缀，返回 (platform, version_name, file_name, suffix)。"""
-    platform = (platform or "").strip().lower()
-    if platform not in RELEASE_PLATFORMS:
-        raise _bad_request("平台只能是 android 或 ios")
+    platform, file_name, suffix = _validate_platform_file(platform, file_name)
 
     version_name = (version_name or "").strip()
     if not _VERSION_PATTERN.fullmatch(version_name):
         raise _bad_request("版本号格式不正确，例如 1.4.0")
     if build_number <= 0:
         raise _bad_request("构建号必须为正整数")
+    return platform, version_name, file_name, suffix
 
+
+def _validate_platform_file(platform: str, file_name: str) -> tuple[str, str, str]:
+    """只校验平台与文件后缀；版本号留空（待解析）时复用。"""
+    platform = (platform or "").strip().lower()
+    if platform not in RELEASE_PLATFORMS:
+        raise _bad_request("平台只能是 android 或 ios")
     file_name = Path(file_name or "").name
     suffix = Path(file_name).suffix.lower()
     if suffix != _PLATFORM_SUFFIX[platform]:
@@ -62,7 +68,7 @@ def _validate_target(
             else "iOS 版本请上传 .ipa 文件"
         )
         raise _bad_request(label)
-    return platform, version_name, file_name, suffix
+    return platform, file_name, suffix
 
 
 def _release_key(
@@ -73,21 +79,28 @@ def _release_key(
     )
 
 
+def _pending_release_key(config: StorageSettings, platform: str, suffix: str) -> str:
+    """版本号待解析时先落到临时键，complete 阶段确认后再落库。"""
+    return config.key(f"releases/{platform}/pending-{uuid4().hex[:16]}{suffix}")
+
+
 def prepare_direct_upload(
     config: StorageSettings,
     *,
     platform: str,
-    version_name: str,
-    build_number: int,
+    version_name: str | None,
+    build_number: int | None,
     file_name: str,
     size_bytes: int,
     sha256: str,
 ) -> dict[str, object]:
     """为浏览器直传生成预签名 PUT 地址，返回地址与必须携带的请求头。"""
     require_storage(config)
-    platform, version_name, file_name, suffix = _validate_target(
-        platform, version_name, build_number, file_name
-    )
+    platform, file_name, suffix = _validate_platform_file(platform, file_name)
+    resolved_version = (version_name or "").strip()
+    has_version = bool(resolved_version) and bool(build_number and build_number > 0)
+    if has_version and not _VERSION_PATTERN.fullmatch(resolved_version):
+        raise _bad_request("版本号格式不正确，例如 1.4.0")
     if size_bytes <= 0:
         raise _bad_request("安装包内容为空")
     if size_bytes > RELEASE_MAX_BYTES:
@@ -100,7 +113,11 @@ def prepare_direct_upload(
         raise _bad_request("SHA256 校验值格式不正确")
 
     content_type = _PLATFORM_CONTENT_TYPE[platform]
-    storage_key = _release_key(config, platform, version_name, build_number, suffix)
+    storage_key = (
+        _release_key(config, platform, resolved_version, int(build_number), suffix)
+        if has_version
+        else _pending_release_key(config, platform, suffix)
+    )
     try:
         upload_url = s3_media.presign_put_url(
             config,
@@ -126,14 +143,42 @@ def prepare_direct_upload(
     }
 
 
+async def _resolve_version_from_storage(
+    config: StorageSettings, storage_key: str, platform: str, file_name: str
+) -> tuple[str, int]:
+    """从对象存储读取已上传安装包，解析出版本号与构建号。"""
+    from app.services import package_metadata
+
+    suffix = Path(file_name).suffix.lower() or _PLATFORM_SUFFIX.get(platform, ".apk")
+    tmp = tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024)
+    try:
+        async for chunk in s3_media.iter_object(config, storage_key):
+            tmp.write(chunk)
+        metadata = package_metadata.parse_stream(
+            tmp, f"package{suffix}", platform
+        )
+    except package_metadata.PackageMetadataError as exc:
+        raise _bad_request(f"无法从安装包解析版本号（{exc}），请手动填写") from exc
+    except s3_media.ObjectStorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail="读取安装包失败，请稍后重试"
+        ) from exc
+    finally:
+        tmp.close()
+    version_name = (metadata.version_name or "").strip()
+    if not version_name or not metadata.build_number:
+        raise _bad_request("未能从安装包解析出版本号，请手动填写")
+    return version_name, metadata.build_number
+
+
 async def complete_direct_upload(
     db: AsyncSession,
     config: StorageSettings,
     *,
     storage_key: str,
     platform: str,
-    version_name: str,
-    build_number: int,
+    version_name: str | None,
+    build_number: int | None,
     file_name: str,
     release_notes: str | None,
     size_bytes: int,
@@ -141,11 +186,9 @@ async def complete_direct_upload(
     admin_user_id: UUID | None,
     published: bool,
 ) -> AppRelease:
-    """直传完成后核对对象大小与 SHA256，再落库。"""
+    """直传完成后核对对象大小与 SHA256；版本留空则从包内解析，再落库。"""
     require_storage(config)
-    platform, version_name, file_name, suffix = _validate_target(
-        platform, version_name, build_number, file_name
-    )
+    platform, file_name, suffix = _validate_platform_file(platform, file_name)
     expected_prefix = f"{config.key('releases')}/" if config.key_prefix else "releases/"
     if not storage_key.startswith(expected_prefix) or not storage_key.endswith(suffix):
         raise _bad_request("存储路径不合法")
@@ -164,6 +207,27 @@ async def complete_direct_upload(
     remote_sha = str((meta.get("metadata") or {}).get("sha256") or "").lower()
     if remote_sha and remote_sha != sha256.strip().lower():
         raise _bad_request("安装包 SHA256 校验不一致，请重新上传")
+
+    needs_parse = not (version_name or "").strip() or not (build_number and build_number > 0)
+    if needs_parse:
+        try:
+            version_name, build_number = await _resolve_version_from_storage(
+                config, storage_key, platform, file_name
+            )
+            platform, version_name, file_name, suffix = _validate_target(
+                platform, version_name, int(build_number), file_name
+            )
+        except Exception:
+            # 解析或校验失败时清掉尚未落库的临时对象，避免留孤儿文件。
+            try:
+                await s3_media.delete_object(config, storage_key)
+            except s3_media.ObjectStorageError:
+                pass
+            raise
+    else:
+        platform, version_name, file_name, suffix = _validate_target(
+            platform, version_name, int(build_number), file_name
+        )
 
     return await _persist_release(
         db,
