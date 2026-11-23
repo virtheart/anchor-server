@@ -1122,7 +1122,30 @@ async def list_tasks(
         )
         .limit(limit)
     )
-    return [await _task_out(db, task, user_id=auth.user.id) for task in result.scalars().all()]
+    items = list(result.scalars().all())
+    if len(items) >= limit:
+        # 列表被 limit 截断时，当天 Top 3 可能排在截断线之外被漏掉。
+        # 用同一组筛选条件单独把这天的 Top 3 补回来（最多 3 条），
+        # 让「今天的三件事」不会因为列表条数上限而消失。
+        timezone = await _user_timezone(db, auth.user.id)
+        try:
+            zone = ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("Asia/Shanghai")
+        today = datetime.now(UTC).astimezone(zone).date()
+        extra = await db.execute(
+            select(Task)
+            .where(
+                *conditions,
+                Task.today_group == "top3",
+                Task.top3_on == today,
+                Task.id.notin_([task.id for task in items]),
+            )
+            .order_by(Task.top3_position.asc().nulls_last(), Task.position)
+            .limit(3)
+        )
+        items.extend(extra.scalars().all())
+    return [await _task_out(db, task, user_id=auth.user.id) for task in items]
 
 
 @router.put("/top3", response_model=Top3Out)

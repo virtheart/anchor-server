@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -185,6 +186,65 @@ async def test_project_and_task_crud(
     assert (await client.get("/api/app/tasks", headers=user.headers)).json() == []
     missing = await client.get(f"/api/app/tasks/{task['id']}", headers=user.headers)
     assert missing.status_code == 404
+
+
+async def test_highlight_clears_same_day_others(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    first = await _create_task(client, user.headers, title="先设焦点")
+    second = await _create_task(client, user.headers, title="再设焦点")
+
+    marked = await client.patch(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        json={"is_highlighted": True},
+    )
+    assert marked.status_code == 200, marked.text
+    assert marked.json()["is_highlighted"] is True
+
+    switched = await client.patch(
+        f"/api/app/tasks/{second['id']}",
+        headers=user.headers,
+        json={"is_highlighted": True},
+    )
+    assert switched.status_code == 200, switched.text
+
+    listed = await client.get("/api/app/tasks", headers=user.headers)
+    assert listed.status_code == 200, listed.text
+    highlighted = {item["id"] for item in listed.json() if item["is_highlighted"]}
+    assert highlighted == {second["id"]}
+
+
+async def test_list_tasks_keeps_today_top3_when_truncated(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    first = await _create_task(
+        client,
+        user.headers,
+        title="排在前面的普通任务",
+        today_group="later",
+        scheduled_time="08:00",
+    )
+    cut = await _create_task(
+        client,
+        user.headers,
+        title="排在截断线外的重点",
+        today_group="later",
+        scheduled_time="18:00",
+    )
+    put = await client.put(
+        "/api/app/top3",
+        headers=user.headers,
+        json={"date": today.isoformat(), "task_ids": [cut["id"]]},
+    )
+    assert put.status_code == 200, put.text
+
+    listed = await client.get(
+        "/api/app/tasks", headers=user.headers, params={"limit": 1}
+    )
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()] == [first["id"], cut["id"]]
 
 
 async def test_subtasks_are_replaced_atomically(

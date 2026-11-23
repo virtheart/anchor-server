@@ -19,7 +19,7 @@ from app.services.reminders import FALLBACK_TIMEZONE
 
 WEEK_HEAT_SLOTS = 8  # 每天 8 个三小时时段
 WEEKDAY_HEAT_ROWS = 5  # 热力图只统计周一到周五
-TOP3_THRESHOLD = 3  # 一天完成 >=3 件算「三件事达成」
+TOP3_THRESHOLD = 3  # 没有 Top 3 记录的日期沿用旧口径：一天完成 >=3 件算达成
 
 TREND_PERIODS: dict[str, int] = {
     "fourWeeks": 4,
@@ -105,6 +105,33 @@ def _empty_days() -> list[int]:
     return [0] * 7
 
 
+async def load_top3_records(
+    db: AsyncSession,
+    user_id: UUID,
+    start: date,
+    end: date,
+) -> dict[date, list[bool]]:
+    """取 [start, end) 每天 Top 3 记录的完成情况：{本地日期: [是否完成, ...]}。
+
+    只认 `top3_on` 落在区间内、且仍在 `top3` 组的任务；删除的任务不算。
+    已完成的 Top 3 记录保留在组里，所以这里能判断「当天选的就是不是都做完了」。
+    """
+    result = await db.execute(
+        select(Task.top3_on, Task.completed_at).where(
+            Task.app_user_id == user_id,
+            Task.deleted_at.is_(None),
+            Task.today_group == "top3",
+            Task.top3_on.is_not(None),
+            Task.top3_on >= start,
+            Task.top3_on < end,
+        )
+    )
+    records: dict[date, list[bool]] = {}
+    for day, completed_at in result.all():
+        records.setdefault(day, []).append(completed_at is not None)
+    return records
+
+
 def _peak_hours(completions: list[Completion]) -> tuple[int | None, int | None, int]:
     slots = [0] * WEEK_HEAT_SLOTS
     for item in completions:
@@ -135,6 +162,7 @@ def summarize_week(
     completions: list[Completion],
     *,
     today: date,
+    top3_records: dict[date, list[bool]] | None = None,
 ) -> dict:
     days = _empty_days()
     for item in completions:
@@ -154,13 +182,36 @@ def summarize_week(
         "days": days,
         "best_day": best_day,
         "active_days": active_days,
-        "top3_days": sum(1 for count in days if count >= TOP3_THRESHOLD),
+        "top3_days": _top3_days(week_start, days, top3_records or {}),
         "top3_target": elapsed,
         "peak_start_hour": peak_start,
         "peak_end_hour": peak_end,
         "peak_count": peak_count,
         "insight_key": insight_key(total, active_days, peak_start),
     }
+
+
+def _top3_days(
+    week_start: date,
+    days: list[int],
+    records: dict[date, list[bool]],
+) -> int:
+    """「三件事达成」天数：当天 Top 3 全部完成的日期数。
+
+    口径统一到 `top3_on`：某天有 Top 3 记录时，只按这些记录判断（至少一条且
+    全部完成）；没有记录的日期（旧数据 / 未使用该功能）回退到旧口径——当天
+    完成 >= 3 件，保证历史数据不会凭空变成 0。
+    """
+    achieved = 0
+    for offset, done_count in enumerate(days):
+        day = week_start + timedelta(days=offset)
+        picked = records.get(day)
+        if picked:
+            if all(picked):
+                achieved += 1
+        elif done_count >= TOP3_THRESHOLD:
+            achieved += 1
+    return achieved
 
 
 def current_week_start(today: date) -> date:
@@ -178,6 +229,9 @@ async def weekly_overview(
     monday = current_week_start(today)
     oldest = monday - timedelta(days=7 * count)
     completions = await load_completions(db, user_id, oldest, monday + timedelta(days=7), zone)
+    top3_records = await load_top3_records(
+        db, user_id, oldest, monday + timedelta(days=7)
+    )
     by_week: dict[date, list[Completion]] = {}
     for item in completions:
         by_week.setdefault(current_week_start(item.completed_at.date()), []).append(item)
@@ -185,7 +239,12 @@ async def weekly_overview(
     weeks: list[dict] = []
     for offset in range(count):
         week_start = monday - timedelta(days=7 * offset)
-        summary = summarize_week(week_start, by_week.get(week_start, []), today=today)
+        summary = summarize_week(
+            week_start,
+            by_week.get(week_start, []),
+            today=today,
+            top3_records=top3_records,
+        )
         previous = by_week.get(week_start - timedelta(days=7), [])
         summary["previous_tasks_done"] = len(previous)
         summary["previous_active_days"] = len({item.completed_at.date() for item in previous})

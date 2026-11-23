@@ -164,6 +164,20 @@ async def _weeks(client: httpx.AsyncClient, headers: dict[str, str], count: int 
     return response.json()
 
 
+async def _put_top3(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    day: date,
+    task_ids: list[UUID],
+) -> None:
+    response = await client.put(
+        "/api/app/top3",
+        headers=headers,
+        json={"date": day.isoformat(), "task_ids": [str(item) for item in task_ids]},
+    )
+    assert response.status_code == 200, response.text
+
+
 async def test_weekly_overview_counts_only_real_completions(
     client: httpx.AsyncClient,
     user: InsightTestUser,
@@ -242,6 +256,38 @@ async def test_weekly_overview_counts_only_real_completions(
         "/api/app/insights/weeks", headers=user.headers, params={"count": 9}
     )
     assert response.status_code == 422
+
+
+async def test_weekly_top3_days_use_day_top3_records(
+    client: httpx.AsyncClient,
+    user: InsightTestUser,
+) -> None:
+    monday = _monday()
+    # 周一只选了 2 件 Top 3，且都完成：旧口径（完成 >=3 件）会漏掉这一天。
+    picked = [await _create_task(client, user.headers, f"周一重点 {i}") for i in range(2)]
+    await _put_top3(client, user.headers, monday, picked)
+    for hour, task_id in zip((9, 11), picked, strict=True):
+        await _complete(task_id, _local(monday, hour))
+
+    data = await _weeks(client, user.headers)
+    assert data["weeks"][0]["top3_days"] == 1
+
+
+async def test_weekly_top3_days_require_all_picks_done(
+    client: httpx.AsyncClient,
+    user: InsightTestUser,
+) -> None:
+    monday = _monday()
+    # 周一 Top 3 选了 2 件只完成 1 件；另有 2 件普通完成凑满 3 件。
+    # 有 Top 3 记录时以记录为准，不能再用「完成 >=3 件」判定。
+    picked = [await _create_task(client, user.headers, f"周一重点 {i}") for i in range(2)]
+    await _put_top3(client, user.headers, monday, picked)
+    await _complete(picked[0], _local(monday, 9))
+    for hour in (10, 11):
+        await _completed_task(client, user.headers, f"周一普通 {hour}", _local(monday, hour))
+
+    data = await _weeks(client, user.headers)
+    assert data["weeks"][0]["top3_days"] == 0
 
 
 async def test_weekly_overview_converts_utc_to_profile_timezone(
