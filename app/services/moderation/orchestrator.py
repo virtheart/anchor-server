@@ -142,6 +142,36 @@ def _reject_note(user: AppUser, target: str, reason: str) -> tuple[str, str]:
     return title, body
 
 
+def _approve_note(user: AppUser, target: str, payload: dict[str, Any]) -> tuple[str, str]:
+    """审核通过也要告诉用户一声：提交后客户端一直显示旧值，没有通知
+    用户根本不知道什么时候生效。"""
+    label = _TARGET_LABEL.get(target, "内容")
+    if target == TARGET_DISPLAY_NAME:
+        name = str(payload.get("text") or user.display_name)
+        return "昵称已通过审核", f"新昵称「{name}」已生效。"
+    return f"{label}已通过审核", f"新{label}已生效。"
+
+
+async def _notify_approved(
+    db: AsyncSession, *, user: AppUser, review: ContentReview
+) -> list[Notification]:
+    title, body = _approve_note(user, review.target, review.payload or {})
+    note = await notifications.emit_notification(
+        db,
+        app_user_id=user.id,
+        kind="content_moderation",
+        title=title,
+        body=body,
+        dedupe_key=f"moderation:{review.target}:{review.id}:approved",
+        data={
+            "target": review.target,
+            "review_id": str(review.id),
+            "result": "approved",
+        },
+    )
+    return [note] if note is not None else []
+
+
 async def _notify_rejected(
     db: AsyncSession,
     *,
@@ -158,7 +188,11 @@ async def _notify_rejected(
         title=title,
         body=body,
         dedupe_key=f"moderation:{target}:{review_id or datetime.now(UTC).isoformat()}",
-        data={"target": target, "review_id": str(review_id) if review_id else None},
+        data={
+            "target": target,
+            "review_id": str(review_id) if review_id else None,
+            "result": "rejected",
+        },
     )
     return [note] if note is not None else []
 
@@ -536,6 +570,7 @@ async def _finalize(
             version = review.payload.get("version")
             if isinstance(version, str):
                 _activate_avatar(user, version)
+        notes = await _notify_approved(db, user=user, review=review)
     else:
         notes = await _notify_rejected(
             db, user=user, target=review.target, review_id=review.id, reason=reason
@@ -543,6 +578,12 @@ async def _finalize(
 
     await db.commit()
     await notifications.publish_notifications(db, notes)
+    # 客户端还挂着旧昵称 / 旧头像，或还标着「审核中」：推一次账号快照，
+    # 让在线端立刻重拉 /me，别等用户杀进程重开。驳回也要推，好让审核中的
+    # 标记消失。
+    from app.services.account_push import push_account
+
+    await push_account(db, user.id, reason="content_moderation")
     return SubmitOutcome(
         status="applied" if approved else "rejected",
         target=review.target,

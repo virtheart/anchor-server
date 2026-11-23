@@ -222,8 +222,46 @@ async def test_manual_approve_applies_new_name(account: tuple[UUID, dict[str, st
         assert refreshed.display_name_updated_at is not None
 
 
-async def test_avatar_monthly_limit_blocks_fourth_upload(
-    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
+async def test_manual_approve_notifies_user(account: tuple[UUID, dict[str, str]]) -> None:
+    """通过也要通知：客户端在审核期间一直显示旧值，不告诉用户就永远不知道生效了。"""
+    user_id, _ = account
+    await _configure(
+        enabled=True, keyword_enabled=True, aliyun_enabled=False, manual_enabled=True
+    )
+
+    async with SessionLocal() as db:
+        user = await db.get(AppUser, user_id)
+        config = await get_moderation_settings(db)
+        await orchestrator.submit_display_name(
+            db, user=user, new_name="通过昵称", ip="1.1.1.1", config=config
+        )
+        review = (
+            await db.execute(
+                select(ContentReview).where(ContentReview.app_user_id == user_id)
+            )
+        ).scalars().one()
+        await orchestrator.decide_manual(
+            db,
+            review=review,
+            approved=True,
+            reason="没问题",
+            reviewer_id=uuid4(),
+            config=config,
+        )
+
+    async with SessionLocal() as db:
+        notes = (
+            await db.execute(
+                select(Notification).where(Notification.app_user_id == user_id)
+            )
+        ).scalars().all()
+        note = next(item for item in notes if item.kind == "content_moderation")
+        assert note.data["result"] == "approved"
+        assert note.data["target"] == "display_name"
+        assert "通过昵称" in note.body
+
+
+async def test_avatar_monthly_limit_blocks_fourth_upload(    client: httpx.AsyncClient, account: tuple[UUID, dict[str, str]]
 ) -> None:
     await _configure(avatar_monthly_limit=3, aliyun_enabled=False, manual_enabled=False)
     headers = account[1]
