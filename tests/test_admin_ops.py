@@ -101,7 +101,7 @@ async def _seed_user() -> SeededUser:
                 app_user_id=user.id,
                 refresh_token_hash=secrets.token_hex(32),
                 expires_at=now + timedelta(days=1),
-                device_name="Pixel",
+                device_name="Xiaomi 25019PNF3C",
                 ip="203.0.113.9",
             )
         )
@@ -233,7 +233,7 @@ async def test_user_detail_aggregates(
         assert stats["focus_minutes_30d"] == 25
         assert stats["feedback_total"] == 1
         assert stats["assistant_calls_30d"] == 1
-        assert body["recent_sessions"][0]["device_name"] == "Pixel"
+        assert body["recent_sessions"][0]["device_name"] == "小米15 Ultra"
         assert body["recent_feedback"][0]["id"] == str(user.feedback_id)
     finally:
         await _cleanup(user)

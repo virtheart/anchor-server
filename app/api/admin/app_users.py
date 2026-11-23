@@ -26,6 +26,7 @@ from app.models.sharing import ProjectMember
 from app.models.task import Project, Task
 from app.services.account_push import push_account
 from app.services.audit import record_audit
+from app.services.devices import display_device_name
 
 router = APIRouter(prefix="/app-users", tags=["admin-app-users"])
 
@@ -578,7 +579,9 @@ async def get_app_user_detail(
     sessions: list[AppUserSession] = []
     seen_devices: set[str] = set()
     for session in session_rows.scalars():
-        device_key = session.device_name or session.user_agent or str(session.id)
+        device_key = display_device_name(
+            session.device_name, session.user_agent
+        ) or str(session.id)
         if device_key in seen_devices:
             continue
         seen_devices.add(device_key)
@@ -656,7 +659,18 @@ async def get_app_user_detail(
             else None
         ),
         stats=stats,
-        recent_sessions=[AppUserSessionItem.model_validate(item) for item in sessions],
+        recent_sessions=[
+            AppUserSessionItem(
+                id=item.id,
+                device_name=display_device_name(item.device_name, item.user_agent),
+                ip=item.ip,
+                created_at=item.created_at,
+                last_seen_at=item.last_seen_at,
+                expires_at=item.expires_at,
+                revoked_at=item.revoked_at,
+            )
+            for item in sessions
+        ],
         recent_feedback=[
             AppUserFeedbackItem.model_validate(item) for item in feedback_rows.scalars()
         ],

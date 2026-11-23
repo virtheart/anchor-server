@@ -25,6 +25,7 @@ from app.models.habit import Habit, HabitCheckIn
 from app.models.notification import Notification
 from app.models.sharing import ProjectMember
 from app.models.task import Project, Task
+from app.services.devices import display_device_name
 from app.services.email import EmailError, send_verification_code_email
 from app.services.otp import (
     OtpChannel,
@@ -79,7 +80,7 @@ async def list_sessions(
     sessions: list[AppUserSession] = []
     seen_devices: set[str] = set()
     for row in rows:
-        device_key = row.device_name or row.user_agent or str(row.id)
+        device_key = display_device_name(row.device_name, row.user_agent) or str(row.id)
         if device_key in seen_devices:
             continue
         seen_devices.add(device_key)
@@ -90,7 +91,7 @@ async def list_sessions(
         items=[
             SessionOut(
                 id=row.id,
-                device_name=row.device_name,
+                device_name=display_device_name(row.device_name, row.user_agent),
                 ip=str(row.ip) if row.ip is not None else None,
                 created_at=row.created_at,
                 last_seen_at=row.last_seen_at,
