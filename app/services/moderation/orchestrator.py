@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import UploadFile
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -87,9 +87,29 @@ class SubmitOutcome:
     notes: list[Notification] = field(default_factory=list)
 
 
+# 词库进到六万条以后，每次提交都全量 SELECT + 建对象会明显拖慢响应。
+# 用「行数 + 最近更新时间」做指纹：后台增删改都会让指纹变化，命中就复用。
+_keyword_cache: tuple[tuple[int, Any], list[KeywordSpec]] | None = None
+
+
 async def load_keyword_specs(db: AsyncSession) -> list[KeywordSpec]:
-    rows = (await db.execute(select(ModerationKeyword).where(ModerationKeyword.enabled))).scalars()
-    return [
+    global _keyword_cache
+    fingerprint = (
+        await db.execute(
+            select(
+                func.count(ModerationKeyword.id),
+                func.max(ModerationKeyword.updated_at),
+            )
+        )
+    ).one()
+    key = (int(fingerprint[0]), fingerprint[1])
+    if _keyword_cache is not None and _keyword_cache[0] == key:
+        return _keyword_cache[1]
+
+    rows = (
+        await db.execute(select(ModerationKeyword).where(ModerationKeyword.enabled))
+    ).scalars()
+    specs = [
         KeywordSpec(
             word=row.word,
             normalized=row.normalized,
@@ -99,6 +119,8 @@ async def load_keyword_specs(db: AsyncSession) -> list[KeywordSpec]:
         )
         for row in rows
     ]
+    _keyword_cache = (key, specs)
+    return specs
 
 
 async def load_allowlist(db: AsyncSession) -> list[str]:

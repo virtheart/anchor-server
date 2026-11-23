@@ -139,11 +139,13 @@ async def test_keyword_hit_rejects_without_creating_review(
 ) -> None:
     user_id, headers = account
     await _configure()
+    # 词库可能已经导入了真实词表，这里用一次性词条，避免撞上已有的唯一约束。
+    word = f"测试违禁词{uuid4().hex[:6]}"
     async with SessionLocal() as db:
         db.add(
             ModerationKeyword(
-                word="巨乳",
-                normalized=normalize("巨乳"),
+                word=word,
+                normalized=normalize(word),
                 category="porn",
                 level="block",
                 gap=2,
@@ -152,21 +154,32 @@ async def test_keyword_hit_rejects_without_creating_review(
         )
         await db.commit()
 
-    response = await client.patch(
-        "/api/app/profile", json={"display_name": "巨大的乳"}, headers=headers
-    )
-    assert response.status_code == 422
-    assert "违规" in response.json()["detail"]
+    try:
+        response = await client.patch(
+            "/api/app/profile", json={"display_name": word}, headers=headers
+        )
+        assert response.status_code == 422
+        assert "违规" in response.json()["detail"]
 
-    async with SessionLocal() as db:
-        assert (
-            await db.execute(select(func.count(ContentReview.id)))
-        ).scalar_one() == 0
-        # 本地拦截不花钱也不占额度，但要给用户一条通知
-        notes = (
-            await db.execute(select(Notification).where(Notification.app_user_id == user_id))
-        ).scalars().all()
-        assert [note.kind for note in notes] == ["content_moderation"]
+        async with SessionLocal() as db:
+            assert (
+                await db.execute(select(func.count(ContentReview.id)))
+            ).scalar_one() == 0
+            # 本地拦截不花钱也不占额度，但要给用户一条通知
+            notes = (
+                await db.execute(
+                    select(Notification).where(Notification.app_user_id == user_id)
+                )
+            ).scalars().all()
+            assert [note.kind for note in notes] == ["content_moderation"]
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(
+                delete(ModerationKeyword).where(
+                    ModerationKeyword.normalized == normalize(word)
+                )
+            )
+            await db.commit()
 
 
 async def test_name_pending_keeps_old_value(

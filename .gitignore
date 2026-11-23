@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-data/
+data/*
+# 随包分发的敏感词表要进仓库，其余 data 内容（本地上传）仍然忽略。
+!data/sensitive-lexicon/
 .DS_Store
 .logs/

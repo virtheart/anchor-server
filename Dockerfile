@@ -36,6 +36,10 @@ COPY --from=builder /opt/venv /opt/venv
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app
+# 词库导入脚本与随包词表：容器里直接 `python scripts/import_sensitive_lexicon.py` 即可，
+# 不用再往服务器传文件。
+COPY scripts ./scripts
+COPY data/sensitive-lexicon ./data/sensitive-lexicon
 
 RUN mkdir -p /app/data /backups && chown -R app:app /app /backups
 USER app

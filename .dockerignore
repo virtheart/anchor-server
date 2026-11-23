@@ -8,6 +8,7 @@ __pycache__
 .mypy_cache
 .ruff_cache
 tests
-data
+# data/uploads 是本地上传目录，不需要进镜像；词库要带上，容器里才能跑导入脚本。
+data/uploads
 Dockerfile
 .dockerignore

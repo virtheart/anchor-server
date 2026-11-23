@@ -157,7 +157,8 @@ def match_keywords(
 
     for spec in specs:
         word = spec.normalized
-        if not word:
+        # 词比待查文本还长就不可能命中：导入大词库后这条短路省掉大半扫描。
+        if not word or len(word) > len(text):
             continue
         spans = _find_all(text, word)
         mode = "exact"

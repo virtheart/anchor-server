@@ -17,6 +17,7 @@ from app.services.alerts import run_alert_scheduler
 from app.services.assistant_settings import ensure_assistant_settings_seeded
 from app.services.backups import run_backup_scheduler
 from app.services.membership_notify import run_membership_expiry_scheduler
+from app.services.moderation.seed import ensure_builtin_keywords
 from app.services.reminders import run_reminder_scheduler
 from app.services.storage_settings import ensure_storage_settings_seeded
 
@@ -32,6 +33,10 @@ async def _seed_settings() -> None:
             if await ensure_assistant_settings_seeded(session):
                 await session.commit()
                 logger.info("已从环境变量导入 AI 助手配置")
+            # 官方保留词必须随部署就有，否则刚上线那阵子谁都能冒充官方。
+            if await ensure_builtin_keywords(session):
+                await session.commit()
+                logger.info("已同步官方保留词")
     except Exception as exc:  # 启动阶段允许后台稍后手动配置
         logger.warning("后台配置导入失败", error=type(exc).__name__, detail=str(exc)[:300])
 

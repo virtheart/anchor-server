@@ -33,6 +33,12 @@ from app.models.moderation import (
 )
 from app.services.audit import record_audit
 from app.services.moderation import aliyun, orchestrator
+from app.services.moderation.categories import CATEGORIES, is_valid_category
+from app.services.moderation.importer import (
+    InvalidCategory,
+    import_words,
+    split_lines,
+)
 from app.services.moderation.keywords import KeywordSpec, normalize  # noqa: F401
 from app.services.moderation.normalize import normalize as normalize_text
 from app.services.moderation.quota import CN_TZ, month_cost_micros, month_window
@@ -636,6 +642,17 @@ class KeywordCreate(BaseModel):
     note: str = Field(default="", max_length=200)
 
 
+class KeywordImport(BaseModel):
+    category: str = Field(default="custom", max_length=20)
+    # 词库文件动辄上万行，4MB 足够放下百万字符的整份词表。
+    text: str = Field(min_length=1, max_length=4_000_000)
+    level: Literal["block", "review"] = "block"
+    gap: int = Field(default=0, ge=0, le=4)
+    note: str = Field(default="", max_length=200)
+    source: Literal["builtin", "custom"] = "builtin"
+    dry_run: bool = False
+
+
 class KeywordPatch(BaseModel):
     level: Literal["block", "review"] | None = None
     gap: int | None = Field(default=None, ge=0, le=4)
@@ -691,6 +708,111 @@ async def list_keywords(
     return KeywordPage(total=total, items=[_keyword_item(row) for row in rows])
 
 
+class CategoryInfo(BaseModel):
+    value: str
+    label: str
+    total: int
+    enabled: int
+
+
+class KeywordImportResult(BaseModel):
+    category: str
+    label: str
+    total: int
+    created: int
+    duplicated: int
+    invalid: int
+    samples: list[str]
+    dry_run: bool
+
+
+@router.get("/keywords/categories", response_model=list[CategoryInfo])
+async def list_keyword_categories(
+    auth: Annotated[AdminAuth, Depends(require_roles(*CONFIG_ROLES))],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> list[CategoryInfo]:
+    """分类及各自的词条数，给后台做分类标签用。"""
+    rows = (
+        await db.execute(
+            select(
+                ModerationKeyword.category,
+                func.count(ModerationKeyword.id),
+                func.count(ModerationKeyword.id).filter(
+                    ModerationKeyword.enabled.is_(True)
+                ),
+            ).group_by(ModerationKeyword.category)
+        )
+    ).all()
+    counts = {category: (int(total), int(enabled)) for category, total, enabled in rows}
+    infos: list[CategoryInfo] = []
+    for value, label in CATEGORIES:
+        total, enabled = counts.pop(value, (0, 0))
+        infos.append(
+            CategoryInfo(value=value, label=label, total=total, enabled=enabled)
+        )
+    # 历史遗留的自定义分类值：别让它们的数据在后台看不见。
+    for value, (total, enabled) in sorted(counts.items()):
+        infos.append(
+            CategoryInfo(value=value, label=value, total=total, enabled=enabled)
+        )
+    return infos
+
+
+@router.post("/keywords/import", response_model=KeywordImportResult)
+async def import_keywords(
+    payload: KeywordImport,
+    request: Request,
+    auth: Annotated[AdminAuth, Depends(require_csrf)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> KeywordImportResult:
+    """按分类导入一整批词（一行一个），重复的自动跳过。
+
+    归一化后全表只保留一份：同一个词已经存在于别的分类时算重复，不会重复入库。
+    """
+    _ensure_role(auth, CONFIG_ROLES)
+    try:
+        result = await import_words(
+            db,
+            category=payload.category,
+            words=split_lines(payload.text),
+            level=payload.level,
+            gap=payload.gap,
+            note=payload.note,
+            source=payload.source,
+            dry_run=payload.dry_run,
+        )
+    except InvalidCategory as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    if not payload.dry_run:
+        await record_audit(
+            db,
+            admin_user_id=auth.admin.id,
+            action="moderation.keywords.imported",
+            target_type="moderation_keywords",
+            target_id=payload.category,
+            after={
+                "total": result.total,
+                "created": result.created,
+                "duplicated": result.duplicated,
+                "invalid": result.invalid,
+            },
+            ip=get_client_ip(request),
+            user_agent=get_user_agent(request),
+        )
+        await db.commit()
+
+    label = dict(CATEGORIES).get(payload.category, payload.category)
+    return KeywordImportResult(
+        category=payload.category,
+        label=label,
+        dry_run=payload.dry_run,
+        **result.as_dict(),
+    )
+
+
 @router.post("/keywords", response_model=list[KeywordItem])
 async def create_keywords(
     payload: KeywordCreate,
@@ -699,6 +821,11 @@ async def create_keywords(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[KeywordItem]:
     _ensure_role(auth, CONFIG_ROLES)
+    if not is_valid_category(payload.category):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"未知分类：{payload.category}",
+        )
     created: list[ModerationKeyword] = []
     skipped: list[str] = []
     for raw in payload.words:
@@ -707,11 +834,11 @@ async def create_keywords(
         if not normalized:
             skipped.append(raw)
             continue
+        # 全表唯一：同一个词换到别的分类也算重复，避免后台出现两行一样的词。
         exists = (
             await db.execute(
                 select(ModerationKeyword.id).where(
-                    ModerationKeyword.normalized == normalized,
-                    ModerationKeyword.category == payload.category,
+                    ModerationKeyword.normalized == normalized
                 )
             )
         ).scalar_one_or_none()
