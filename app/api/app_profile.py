@@ -501,16 +501,24 @@ async def get_avatar(
     在私有桶/内网 endpoint/HTTP 场景下手机端经常加载失败。
 
     `v` 是对象版本：合法 32 位 hex 就按它取，能命中客户端手里尚未过期的旧链接；
+    `legacy` 取版本化之前的固定 key，供后台审核详情回看「审核前」头像；
     不合法（含版本化之前 12 位随机串的老链接）则忽略，回落到当前版本或老 key，
     这样老用户的头像不会因为改造而 404。
     """
     user = await db.get(AppUser, user_id)
-    if user is None or not user.avatar_url:
+    if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
     config = await get_storage_settings(db)
     require_storage(config)
-    if v is not None and _AVATAR_VERSION_RE.fullmatch(v):
+    legacy = v == "legacy"
+    if legacy:
+        key = legacy_avatar_object_key(config, user_id)
+    elif v is not None and _AVATAR_VERSION_RE.fullmatch(v):
+        # 指定版本就直接取：用户首次上传、审核中的头像还没有生效指针，
+        # 后台仍需要按版本预览「审核后」的图。
         key = avatar_object_key(config, user_id, v)
+    elif not user.avatar_url:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="头像不存在")
     elif user.avatar_version:
         key = avatar_object_key(config, user_id, user.avatar_version)
     else:
@@ -526,7 +534,9 @@ async def get_avatar(
             status_code=status.HTTP_502_BAD_GATEWAY, detail="头像读取失败，请稍后重试"
         ) from exc
     # 版本化 key 的内容永不改变，可以强缓存；老 key 仍可能被替换，保持短缓存。
-    versioned = bool(v and _AVATAR_VERSION_RE.fullmatch(v)) or bool(user.avatar_version)
+    versioned = (not legacy) and (
+        bool(v and _AVATAR_VERSION_RE.fullmatch(v)) or bool(user.avatar_version)
+    )
     return StreamingResponse(
         s3_media.iter_object(config, key),
         media_type=str(meta["content_type"]),

@@ -180,6 +180,62 @@ async def test_legacy_avatar_key_falls_back(
     assert response.content == PNG_1PX
 
 
+async def test_legacy_avatar_snapshot_survives_versioning(
+    client: httpx.AsyncClient,
+    account: tuple[UUID, dict[str, str]],
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
+) -> None:
+    """审核通过后指针切到新版本，?v=legacy 仍要能取到审核前的老头像。"""
+    user_id, _ = account
+    new_version = "a" * 32
+    async with SessionLocal() as db:
+        user = await db.get(AppUser, user_id)
+        assert user is not None
+        user.avatar_version = new_version
+        user.avatar_url = f"/api/app/avatars/{user_id}?v={new_version}"
+        await db.commit()
+
+    fake_object_storage[("anchor-test", f"anchor-test/avatars/{user_id}/avatar")] = (
+        PNG_1PX,
+        "image/png",
+    )
+    fake_object_storage[("anchor-test", f"anchor-test/avatars/{user_id}/{new_version}")] = (
+        JPEG_STUB,
+        "image/jpeg",
+    )
+
+    old = await client.get(f"/api/app/avatars/{user_id}?v=legacy")
+    assert old.status_code == 200
+    assert old.content == PNG_1PX
+    # 老 key 可能被旧客户端替换，不能按 immutable 强缓存。
+    assert old.headers["cache-control"] == "private, max-age=3600"
+
+    current = await client.get(f"/api/app/avatars/{user_id}")
+    assert current.status_code == 200
+    assert current.content == JPEG_STUB
+
+
+async def test_versioned_avatar_readable_before_activation(
+    client: httpx.AsyncClient,
+    account: tuple[UUID, dict[str, str]],
+    fake_object_storage: dict[tuple[str, str], tuple[bytes, str]],
+) -> None:
+    """首次上传头像时用户还没有生效头像，后台仍要能预览待审版本。"""
+    user_id, _ = account
+    pending_version = "b" * 32
+    fake_object_storage[("anchor-test", f"anchor-test/avatars/{user_id}/{pending_version}")] = (
+        PNG_1PX,
+        "image/png",
+    )
+
+    pending = await client.get(f"/api/app/avatars/{user_id}?v={pending_version}")
+    assert pending.status_code == 200
+    assert pending.content == PNG_1PX
+
+    current = await client.get(f"/api/app/avatars/{user_id}")
+    assert current.status_code == 404
+
+
 async def test_malformed_version_is_ignored(
     client: httpx.AsyncClient,
     account: tuple[UUID, dict[str, str]],
