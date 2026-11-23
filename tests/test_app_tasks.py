@@ -989,7 +989,7 @@ async def test_span_days_consume_free_reminder_slots(
     span = await _create_task(
         client,
         user.headers,
-        title="占满额度的区间任务",
+        title="按天占额度的区间任务",
         scheduled_on=start.isoformat(),
         end_on=(start + timedelta(days=2)).isoformat(),
         scheduled_time="09:00",
@@ -997,18 +997,90 @@ async def test_span_days_consume_free_reminder_slots(
     )
     assert len(span["daily_reminds"]) == 2
 
+    # 三天各占 1 个名额，不会在第一天一次性扣 3 个。
+    for hour in (10, 11):
+        same_day = await client.post(
+            "/api/app/tasks",
+            headers=user.headers,
+            json={
+                "title": f"同一天提醒 {hour}",
+                "scheduled_on": start.isoformat(),
+                "scheduled_time": f"{hour:02d}:00",
+                "reminder": "at_time",
+            },
+        )
+        assert same_day.status_code == 201, same_day.text
+
     rejected = await client.post(
         "/api/app/tasks",
         headers=user.headers,
         json={
-            "title": "超额提醒",
+            "title": "当天超额提醒",
             "scheduled_on": start.isoformat(),
-            "scheduled_time": "10:00",
+            "scheduled_time": "12:00",
             "reminder": "at_time",
         },
     )
     assert rejected.status_code == 403
     assert rejected.json()["detail"]["code"] == "reminder_limit_reached"
+    assert rejected.json()["detail"]["day"] == start.isoformat()
+
+
+async def test_span_quota_is_charged_on_each_covered_day(
+    client: httpx.AsyncClient,
+    user: TaskTestUser,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """三天区间在每一天各占 1 个名额，不预扣，也不影响其他日期。"""
+    from app.services import free_limits_settings
+
+    async def _limit_two(session: object) -> free_limits_settings.FreeLimitsSettings:
+        return free_limits_settings.FreeLimitsSettings(active_reminder_limit=2)
+
+    monkeypatch.setattr(free_limits_settings, "get_free_limits_settings", _limit_two)
+
+    start = date.today() + timedelta(days=1)
+    span = await _create_task(
+        client,
+        user.headers,
+        title="三天提醒任务",
+        scheduled_on=start.isoformat(),
+        end_on=(start + timedelta(days=2)).isoformat(),
+        scheduled_time="09:00",
+        reminder="at_time",
+    )
+    assert len(span["daily_reminds"]) == 2
+
+    for offset in range(3):
+        day = start + timedelta(days=offset)
+        # 区间任务已占 1 个名额，当天还可以再加 1 个。
+        ok = await client.post(
+            "/api/app/tasks",
+            headers=user.headers,
+            json={
+                "title": f"{day.isoformat()} 当日提醒",
+                "scheduled_on": day.isoformat(),
+                "scheduled_time": "10:00",
+                "reminder": "at_time",
+            },
+        )
+        assert ok.status_code == 201, ok.text
+
+        # 再加一个就超当天的 2 个名额，报错日期必须是当天。
+        rejected = await client.post(
+            "/api/app/tasks",
+            headers=user.headers,
+            json={
+                "title": f"{day.isoformat()} 超额提醒",
+                "scheduled_on": day.isoformat(),
+                "scheduled_time": "11:00",
+                "reminder": "at_time",
+            },
+        )
+        assert rejected.status_code == 403, rejected.text
+        detail = rejected.json()["detail"]
+        assert detail["code"] == "reminder_limit_reached"
+        assert detail["day"] == day.isoformat()
 
 
 async def test_assigned_task_appears_in_default_list(

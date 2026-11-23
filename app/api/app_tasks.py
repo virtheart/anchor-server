@@ -382,18 +382,32 @@ def _span_reminder_time(task: Task) -> time | None:
     return task.daily_reminder_time or task.scheduled_time
 
 
-def _span_day_count(task: Task, *, today: date) -> int:
-    """任务从今天（不含开始日）起还剩多少个未来提醒名额。"""
-    if task.end_on is None or task.reminder == "none" or task.completed_at is not None:
-        return 0
-    if task.skipped_at is not None or task.deleted_at is not None:
-        return 0
-    if task.scheduled_on is None or task.end_on < today:
-        return 0
-    first = max(task.scheduled_on + timedelta(days=1), today)
-    if first > task.end_on:
-        return 0
-    return (task.end_on - first).days + 1
+def _reminder_days(
+    *,
+    scheduled_on: date | None,
+    end_on: date | None,
+    reminder: str,
+    remind_at: datetime | None,
+    timezone: str,
+    now: datetime,
+) -> set[date]:
+    """这次操作会在哪些自然日新增提醒；额度按天独立计算。"""
+    if reminder == "none" or scheduled_on is None:
+        return set()
+    try:
+        zone = ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("Asia/Shanghai")
+    days: set[date] = set()
+    if remind_at is not None and remind_at >= now:
+        days.add(remind_at.astimezone(zone).date())
+    if end_on is not None:
+        today = now.astimezone(zone).date()
+        day = max(scheduled_on + timedelta(days=1), today)
+        while day <= end_on:
+            days.add(day)
+            day += timedelta(days=1)
+    return days
 
 
 async def _task_out(db: AsyncSession, task: Task, *, user_id: UUID) -> TaskOut:
@@ -1166,23 +1180,18 @@ async def create_task(
         timezone,
         quiet_window,
     )
-    slots = 0
-    if remind_at is not None and remind_at >= now:
-        slots += 1
-    if (
-        payload.end_on is not None
-        and payload.scheduled_on is not None
-        and payload.reminder != "none"
-    ):
-        try:
-            local_zone = ZoneInfo(timezone)
-        except (ZoneInfoNotFoundError, ValueError):
-            local_zone = ZoneInfo("Asia/Shanghai")
-        first = max(payload.scheduled_on + timedelta(days=1), now.astimezone(local_zone).date())
-        if first <= payload.end_on:
-            slots += (payload.end_on - first).days + 1
-    if slots:
-        await plan_limits.ensure_reminder_capacity(db, auth.user.id, now=now, additional=slots)
+    days = _reminder_days(
+        scheduled_on=payload.scheduled_on,
+        end_on=payload.end_on,
+        reminder=payload.reminder,
+        remind_at=remind_at,
+        timezone=timezone,
+        now=now,
+    )
+    if days:
+        await plan_limits.ensure_reminder_capacity(
+            db, auth.user.id, days=days, now=now
+        )
     task = Task(
         app_user_id=auth.user.id,
         project_id=project_id,
@@ -1363,7 +1372,9 @@ async def update_task(
     else:
         task.end_on = final_end
         task.daily_reminder_time = final_daily_time
-    timezone, quiet_window = await _user_reminder_prefs(db, auth.user.id)
+    # 提醒时刻属于任务创建者：项目成员代编辑时也要用创建者的时区与免打扰设置，
+    # 否则会和 process_due_reminders / recompute_user_reminders 的口径不一致。
+    timezone, quiet_window = await _user_reminder_prefs(db, task.app_user_id)
     task.remind_at = compute_remind_at(
         task.scheduled_on,
         task.daily_reminder_time or task.scheduled_time,
@@ -1384,24 +1395,21 @@ async def update_task(
     if triaged is not None:
         task.triaged_at = now if triaged else None
     if task.completed_at is None and task.skipped_at is None:
-        slots = 0
-        if task.remind_at is not None and task.remind_at >= now:
-            slots += 1
-        if task.end_on is not None and task.scheduled_on is not None and task.reminder != "none":
-            try:
-                local_zone = ZoneInfo(timezone)
-            except (ZoneInfoNotFoundError, ValueError):
-                local_zone = ZoneInfo("Asia/Shanghai")
-            first = max(task.scheduled_on + timedelta(days=1), now.astimezone(local_zone).date())
-            if first <= task.end_on:
-                slots += (task.end_on - first).days + 1
-        if slots:
+        days = _reminder_days(
+            scheduled_on=task.scheduled_on,
+            end_on=task.end_on,
+            reminder=task.reminder,
+            remind_at=task.remind_at,
+            timezone=timezone,
+            now=now,
+        )
+        if days:
             await plan_limits.ensure_reminder_capacity(
                 db,
                 task.app_user_id,
+                days=days,
                 exclude_task_id=task.id,
                 now=now,
-                additional=slots,
             )
     if task.is_highlighted:
         await _clear_other_highlights(db, task.app_user_id, task.scheduled_on, keep_id=task.id)
@@ -1423,7 +1431,7 @@ async def update_task(
     elif current_series is None:
         series = _series_from_task(
             task,
-            timezone=await _user_timezone(db, auth.user.id),
+            timezone=await _user_timezone(db, task.app_user_id),
         )
         series.start_on = final_on or date.today()
         db.add(series)

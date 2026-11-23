@@ -9,12 +9,12 @@
 Pro 为一次买断，`active_membership` 对 lifetime 成员始终返回记录。
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.app_user import AppUserProfile
@@ -50,38 +50,52 @@ async def ensure_pro(db: AsyncSession, user_id: UUID, feature: str) -> None:
         raise pro_required(feature)
 
 
-async def _active_reminder_slots(
-    db: AsyncSession,
-    user_id: UUID,
-    *,
-    exclude_task_id: UUID | None,
-    moment: datetime,
-) -> int:
-    """单日任务每个 1 个名额；区间任务从今天起每天各 1 个名额（不含开始日）。"""
-    conditions = [
-        Task.app_user_id == user_id,
-        Task.deleted_at.is_(None),
-        Task.completed_at.is_(None),
-        Task.skipped_at.is_(None),
-        Task.remind_at.is_not(None),
-        Task.remind_at >= moment,
-    ]
-    if exclude_task_id is not None:
-        conditions.append(Task.id != exclude_task_id)
-    count = await db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
-
+async def _user_zone(db: AsyncSession, user_id: UUID) -> ZoneInfo:
     profile = await db.get(AppUserProfile, user_id)
     timezone_name = profile.timezone if profile is not None else None
     try:
-        zone = ZoneInfo(timezone_name or "Asia/Shanghai")
+        return ZoneInfo(timezone_name or "Asia/Shanghai")
     except (ZoneInfoNotFoundError, ValueError):
-        zone = ZoneInfo("Asia/Shanghai")
-    today = moment.astimezone(zone).date()
+        return ZoneInfo("Asia/Shanghai")
+
+
+async def _daily_reminder_counts(
+    db: AsyncSession,
+    user_id: UUID,
+    *,
+    days: set[date],
+    exclude_task_id: UUID | None,
+    zone: ZoneInfo,
+    moment: datetime,
+) -> dict[date, int]:
+    """每个自然日独立计数：当天要响的提醒各占 1 个名额。"""
+    counts: dict[date, int] = {day: 0 for day in days}
+    # 免打扰顺延可能把区间任务开始日的提醒挪到次日；同一条提醒当天只算一次。
+    counted: set[tuple[UUID, date]] = set()
+
+    single_tasks = await db.scalars(
+        select(Task).where(
+            Task.app_user_id == user_id,
+            Task.deleted_at.is_(None),
+            Task.completed_at.is_(None),
+            Task.skipped_at.is_(None),
+            Task.remind_at.is_not(None),
+            Task.remind_at >= moment,
+        )
+    )
+    for task in single_tasks:
+        if task.id == exclude_task_id or task.remind_at is None:
+            continue
+        day = task.remind_at.astimezone(zone).date()
+        if day in counts:
+            counts[day] += 1
+            counted.add((task.id, day))
 
     span_tasks = await db.scalars(
         select(Task).where(
             Task.app_user_id == user_id,
             Task.end_on.is_not(None),
+            Task.scheduled_on.is_not(None),
             Task.reminder != "none",
             Task.deleted_at.is_(None),
             Task.completed_at.is_(None),
@@ -89,50 +103,65 @@ async def _active_reminder_slots(
         )
     )
     for task in span_tasks:
-        if task.id == exclude_task_id or task.scheduled_on is None:
+        if task.id == exclude_task_id or task.scheduled_on is None or task.end_on is None:
             continue
-        if task.end_on is None or task.end_on < today:
-            continue
-        first = max(task.scheduled_on + timedelta(days=1), today)
-        if first <= task.end_on:
-            count += (task.end_on - first).days + 1
-    return count
+        for day in days:
+            if (task.id, day) in counted:
+                continue
+            if task.scheduled_on < day <= task.end_on:
+                counts[day] += 1
+    return counts
 
 
 async def ensure_reminder_capacity(
     db: AsyncSession,
     user_id: UUID,
     *,
+    days: set[date],
     exclude_task_id: UUID | None = None,
     now: datetime | None = None,
-    additional: int = 1,
 ) -> None:
-    """免费用户可保留的进行中提醒数量由后台「免费权益」设置决定。
+    """免费额度按自然日计算；区间任务的每一天各占当天 1 个名额，不在创建时预扣。
 
-    Pro 用户不受限。[additional] 是本次操作要新增的名额数，跨天任务每天算 1 个。
+    Pro 用户不受限。
     """
-    if await is_pro(db, user_id):
-        return
-    if additional <= 0:
+    if await is_pro(db, user_id) or not days:
         return
 
     config = await free_limits_settings.get_free_limits_settings(db)
     limit = config.active_reminder_limit
 
-    def _rejected() -> HTTPException:
+    def _rejected(day: date) -> HTTPException:
         return HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
                 "code": "reminder_limit_reached",
                 "limit": limit,
-                "message": (f"免费版最多同时保留 {limit} 个进行中的提醒，开通 Pro 后可无限设置"),
+                "day": day.isoformat(),
+                "message": (
+                    f"免费版每天最多 {limit} 个提醒，"
+                    f"{day.isoformat()} 当天名额已用完，开通 Pro 后可无限设置"
+                ),
             },
         )
 
-    if limit <= 0:
-        raise _rejected()
-
     moment = now or datetime.now(UTC)
-    used = await _active_reminder_slots(db, user_id, exclude_task_id=exclude_task_id, moment=moment)
-    if used + additional > limit:
-        raise _rejected()
+    zone = await _user_zone(db, user_id)
+    today = moment.astimezone(zone).date()
+    target_days = {day for day in days if day >= today}
+    if not target_days:
+        return
+    if limit <= 0:
+        raise _rejected(min(target_days))
+
+    counts = await _daily_reminder_counts(
+        db,
+        user_id,
+        days=target_days,
+        exclude_task_id=exclude_task_id,
+        zone=zone,
+        moment=moment,
+    )
+    for day in sorted(target_days):
+        if counts[day] >= limit:
+            raise _rejected(day)
