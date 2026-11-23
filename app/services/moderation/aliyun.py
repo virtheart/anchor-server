@@ -1,35 +1,36 @@
 """阿里云内容安全（Green 2022-03-02）多模态异步审核客户端。
 
-只用标准库 + httpx 实现 ACS3-HMAC-SHA256 签名，不引 SDK：
-- 提交 `MultimodalAsyncModeration`，返回 `Data.ReqId`
-- 查询 `DescribeMultimodalModerationResult`，返回 `Data.RiskLevel` 与命中标签
+走官方 Python SDK `alibabacloud_green20220302`（签名、Body 构建、超时都交给 SDK）：
+- `Client.multimodal_async_moderation_async` → 提交，返回 `Data.ReqId`
+- `Client.describe_multimodal_moderation_result_async` → 查询 `Data.RiskLevel`
+
+用 `*_async` 而非同步方法：同步方法会阻塞事件循环，把整个 API 拖慢。
+SDK 只认 snake_case 的模型字段，`to_map()` 出来的又是 PascalCase，
+这里统一先 `to_map()` 再按原始 JSON 结构解析，避免两套字段名混用。
 
 两个硬约束写死在代码里而不是交配置：
 1. 查询接口不计费，所以成本只在提交时记；轮询记录 `billed=False`。
 2. 任何失败都抛 [AliyunModerationError]，**绝不** fail-open ——
-   AK 过期、网络抖动、返回结构异常都必须让编排器转人工或拒绝。
+   AK 过期、网络抖动、SDK 抛错都必须让编排器转人工或拒绝。
+否则「审核接口挂了 = 所有内容自动通过」，等于把审核关掉。
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import time
-import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote
 
-import httpx
+from alibabacloud_green20220302 import models as green_models
+from alibabacloud_green20220302.client import Client
+from alibabacloud_tea_openapi import models as open_api_models
 
 from app.services.moderation.settings import ModerationSettings
 
-ALGORITHM = "ACS3-HMAC-SHA256"
-API_VERSION = "2022-03-02"
 SUBMIT_ACTION = "MultimodalAsyncModeration"
 RESULT_ACTION = "DescribeMultimodalModerationResult"
+DEFAULT_REGION = "cn-shanghai"
 
 
 class AliyunModerationError(RuntimeError):
@@ -41,7 +42,7 @@ class AliyunModerationError(RuntimeError):
         *,
         request_id: str | None = None,
         code: str | None = None,
-        retryable: bool = True,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.request_id = request_id
@@ -49,16 +50,14 @@ class AliyunModerationError(RuntimeError):
         self.retryable = retryable
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class RiskLabel:
     label: str
     description: str = ""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ModerationResult:
-    """一次查询的结果快照，直接塞进 `content_reviews.aliyun_result`。"""
-
     req_id: str
     risk_level: str
     labels: tuple[RiskLabel, ...] = ()
@@ -72,78 +71,57 @@ class ModerationResult:
                 {"label": label.label, "description": label.description}
                 for label in self.labels
             ],
-            "raw": self.raw,
         }
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class SubmitResult:
     req_id: str
     request_id: str | None
     raw: dict[str, Any]
 
 
-def _percent_encode(value: str) -> str:
-    return quote(value, safe="~")
+def _region_of(endpoint: str) -> str:
+    """`green-cip.cn-shanghai.aliyuncs.com` → `cn-shanghai`。
 
-
-def _canonical_query(params: dict[str, str]) -> str:
-    return "&".join(
-        f"{_percent_encode(key)}={_percent_encode(params[key])}" for key in sorted(params)
-    )
-
-
-def _sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sign_request(
-    *,
-    access_key_id: str,
-    access_key_secret: str,
-    action: str,
-    endpoint: str,
-    body: dict[str, str],
-    nonce: str,
-    timestamp: str,
-) -> tuple[str, dict[str, str], bytes]:
-    """构造 V3 签名请求。返回 (url, headers, body_bytes)。
-
-    参数走 form body（RPC 风格），canonical query 为空。
-    抽成纯函数是为了能拿固定输入写断言，不必真联网。
+    SDK 要求显式 region_id，但我们后台只让填 endpoint（换地域改一处就够）。
     """
-    payload = _canonical_query(body).encode()
-    headers = {
-        "host": endpoint,
-        "x-acs-action": action,
-        "x-acs-version": API_VERSION,
-        "x-acs-date": timestamp,
-        "x-acs-signature-nonce": nonce,
-        "x-acs-content-sha256": _sha256_hex(payload),
-        "content-type": "application/x-www-form-urlencoded",
-    }
-    signed_headers = ";".join(sorted(headers))
-    canonical_headers = "".join(f"{name}:{headers[name]}\n" for name in sorted(headers))
-    canonical_request = "\n".join(
-        [
-            "POST",
-            "/",
-            "",
-            canonical_headers,
-            signed_headers,
-            _sha256_hex(payload),
-        ]
+    parts = [part for part in endpoint.split(".") if part]
+    if len(parts) >= 3 and parts[-2] == "aliyuncs":
+        return parts[-3]
+    return DEFAULT_REGION
+
+
+def build_client(config: ModerationSettings) -> Client:
+    """按当前配置构造 SDK 客户端。
+
+    超时沿用后台的 `aliyun_timeout_seconds`；SDK 用毫秒。
+    连接超时压到 3 秒以内，避免 endpoint 不通时把整个请求拖满读超时。
+    """
+    timeout_ms = config.aliyun_timeout_seconds * 1000
+    return Client(
+        open_api_models.Config(
+            access_key_id=config.aliyun_access_key_id,
+            access_key_secret=config.secret_value,
+            endpoint=config.aliyun_endpoint,
+            region_id=_region_of(config.aliyun_endpoint),
+            connect_timeout=min(3000, timeout_ms),
+            read_timeout=timeout_ms,
+        )
     )
-    string_to_sign = f"{ALGORITHM}\n{_sha256_hex(canonical_request.encode())}"
-    signature = hmac.new(
-        access_key_secret.encode(), string_to_sign.encode(), hashlib.sha256
-    ).hexdigest()
-    headers["authorization"] = (
-        f"{ALGORITHM} Credential={access_key_id},"
-        f"SignedHeaders={signed_headers},Signature={signature}"
-    )
-    headers["accept"] = "application/json"
-    return f"https://{endpoint}/", headers, payload
+
+
+def _body_map(response: Any) -> dict[str, Any]:
+    """把 SDK 的响应体转成原始 JSON 结构（PascalCase）。
+
+    `to_map()` 输出的就是接口原样字段（`Data.ReqId`、`Data.RiskLevel`），
+    直接喂给后面的解析逻辑，不用为 SDK 再维护一套 attribute 读取。
+    """
+    body = getattr(response, "body", None)
+    if body is None:
+        return {}
+    to_map = getattr(body, "to_map", None)
+    return to_map() if callable(to_map) else {}
 
 
 async def _invoke(
@@ -151,40 +129,43 @@ async def _invoke(
     action: str,
     params: dict[str, str],
 ) -> tuple[dict[str, Any], int]:
-    """发一次请求，返回 (响应 JSON, 耗时毫秒)。"""
+    """发一次 SDK 调用，返回 (响应 JSON, 耗时毫秒)。"""
     started = time.perf_counter()
-    timestamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    url, headers, payload = sign_request(
-        access_key_id=config.aliyun_access_key_id,
-        access_key_secret=config.secret_value,
-        action=action,
-        endpoint=config.aliyun_endpoint,
-        body=params,
-        nonce=uuid.uuid4().hex,
-        timestamp=timestamp,
-    )
+    client = build_client(config)
     try:
-        async with httpx.AsyncClient(timeout=config.aliyun_timeout_seconds) as client:
-            response = await client.post(url, content=payload, headers=headers)
-    except httpx.HTTPError as exc:
-        raise AliyunModerationError(f"阿里云请求失败：{exc}") from exc
-    latency_ms = int((time.perf_counter() - started) * 1000)
-
-    try:
-        data = response.json()
-    except ValueError as exc:
+        if action == SUBMIT_ACTION:
+            response = await client.multimodal_async_moderation_async(
+                green_models.MultimodalAsyncModerationRequest(
+                    service=params["Service"],
+                    service_parameters=params["ServiceParameters"],
+                )
+            )
+        elif action == RESULT_ACTION:
+            response = await client.describe_multimodal_moderation_result_async(
+                green_models.DescribeMultimodalModerationResultRequest(
+                    req_id=params["ReqId"]
+                )
+            )
+        else:  # pragma: no cover - 只有内部两处调用，写错是编程错误
+            raise AliyunModerationError(f"未知的阿里云接口：{action}")
+    except AliyunModerationError:
+        raise
+    except Exception as exc:  # SDK 抛 TeaException / 网络异常等
         raise AliyunModerationError(
-            f"阿里云返回非 JSON（HTTP {response.status_code}）",
-            retryable=response.status_code >= 500,
+            f"阿里云 SDK 调用失败：{type(exc).__name__}: {exc}",
+            retryable=True,
         ) from exc
 
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    data = _body_map(response)
+    status_code = int(getattr(response, "status_code", 0) or 0)
     code = data.get("Code")
-    if response.status_code >= 400 or code not in (200, "200", None):
+    if status_code >= 400 or code not in (200, "200", None):
         raise AliyunModerationError(
-            str(data.get("Message") or data.get("Msg") or f"HTTP {response.status_code}"),
+            str(data.get("Message") or data.get("Msg") or f"HTTP {status_code}"),
             request_id=data.get("RequestId"),
             code=str(code) if code is not None else None,
-            retryable=response.status_code >= 500 or response.status_code == 429,
+            retryable=status_code >= 500 or status_code == 429,
         )
     return data, latency_ms
 
@@ -252,7 +233,10 @@ async def fetch_result(
     for group in (payload.get("MainData"), *(payload.get("CommentDatas") or [])):
         if not isinstance(group, dict):
             continue
-        for item in group.get("Results") or []:
+        # 官方文档的字段是单数 `Result`；早期示例出现过 `Results`，两种都兜住，
+        # 否则 RiskLevel 有值但命中标签永远是空的，后台队列就没有依据可看。
+        items = group.get("Result") or group.get("Results") or []
+        for item in items:
             if isinstance(item, dict) and item.get("Label"):
                 labels.append(
                     RiskLabel(

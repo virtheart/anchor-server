@@ -23,6 +23,7 @@ dependencies = [
     "alibabacloud-tea-openapi>=0.4.7",
     "pyjwt>=2.15.1",
     "python-multipart>=0.0.34",
+    "alibabacloud-green20220302>=3.6.8",
 ]
 
 [project.optional-dependencies]

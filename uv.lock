@@ -210,6 +210,20 @@ wheels = [
 ]
 
 [[package]]
+name = "alibabacloud-gateway-pop"
+version = "0.1.6"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "alibabacloud-credentials" },
+    { name = "alibabacloud-gateway-spi" },
+    { name = "darabonba-core" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/25/55/958f8d871d41bccd31cb8747e5a662386408153bc5cc2431318c926cf27b/alibabacloud_gateway_pop-0.1.6.tar.gz", hash = "sha256:498757f8fb1afc6aa960a941cfc362924380d7bc021b18b60427d7e555c55ebd", size = 10312, upload-time = "2026-11-10T07:25:05.63Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/aa/c6/84230d39c29fc57a0a74d621a4f85aab00aabce1267e57a7dcc96769cefa/alibabacloud_gateway_pop-0.1.6-py3-none-any.whl", hash = "sha256:08c273f6531d821c21e16af8fb02b7aef01c4c330274a62a93192731d3790a1d", size = 10560, upload-time = "2026-11-10T07:25:04.731Z" },
+]
+
+[[package]]
 name = "alibabacloud-gateway-spi"
 version = "0.0.4"
 source = { registry = "https://pypi.org/simple" }
@@ -219,6 +233,20 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/cd/67/7cd36a36bf0ec53efd3fe31eaf398713f375b7b1cdcd32c51b6c0fdc09e2/alibabacloud_gateway_spi-0.0.4.tar.gz", hash = "sha256:73d6e20d65b54eed26d89c19640d3a7572e18c45ecada627f806f5dbe8ed2130", size = 4253, upload-time = "2026-06-25T06:34:08.238Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/45/85/81170c45e9d1240736f9776a1c690b958c975509381221b5f8d960b5376d/alibabacloud_gateway_spi-0.0.4-py3-none-any.whl", hash = "sha256:0d5256e95d8719da8ec9611b7ffbb12c2d26fdf7ce52c8f64e4e06350731e893", size = 4290, upload-time = "2026-06-25T06:34:07.22Z" },
+]
+
+[[package]]
+name = "alibabacloud-green20220302"
+version = "3.6.10"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "alibabacloud-gateway-pop" },
+    { name = "alibabacloud-tea-openapi" },
+    { name = "darabonba-core" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6f/49/41be6528a0c53ab178c0702cd96bf9060ef52d1769ab05a910cbf7bd89d3/alibabacloud_green20220302-3.6.10.tar.gz", hash = "sha256:b3bc97aa123ae819d2202d0d8a183294f0ad5e10a29a0469ed36319b3d29ce7b", size = 58027, upload-time = "2026-11-09T17:38:18.775Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fe/17/07542b1dc9ab6c8d0351a05c2e224ca2352db063e86452819971f3033c87/alibabacloud_green20220302-3.6.10-py3-none-any.whl", hash = "sha256:8e2c13f65dc15be15d28c6538ac770f6fc3e39be807f222d1b2fb3c92849e3d2", size = 120399, upload-time = "2026-11-09T17:38:17.739Z" },
 ]
 
 [[package]]
@@ -268,6 +296,7 @@ dependencies = [
     { name = "aiosmtplib" },
     { name = "alembic" },
     { name = "alibabacloud-dysmsapi20170525" },
+    { name = "alibabacloud-green20220302" },
     { name = "alibabacloud-tea-openapi" },
     { name = "argon2-cffi" },
     { name = "asyncpg" },
@@ -305,6 +334,7 @@ requires-dist = [
     { name = "aiosmtplib", specifier = ">=5.1.3" },
     { name = "alembic", specifier = ">=1.14" },
     { name = "alibabacloud-dysmsapi20170525", specifier = ">=4.6.0" },
+    { name = "alibabacloud-green20220302", specifier = ">=3.6.8" },
     { name = "alibabacloud-tea-openapi", specifier = ">=0.4.7" },
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "asyncpg", specifier = ">=0.30" },

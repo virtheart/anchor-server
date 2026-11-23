@@ -5,6 +5,7 @@
 """
 
 import base64
+import json
 import secrets
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -281,25 +282,97 @@ async def test_disabled_moderation_writes_through(
 # --------------------------------------------------------------------------- #
 
 
-def test_signature_is_deterministic_and_well_formed() -> None:
-    kwargs = {
-        "access_key_id": "AKID",
-        "access_key_secret": "SECRET",
-        "action": aliyun.SUBMIT_ACTION,
-        "endpoint": "green-cip.cn-shanghai.aliyuncs.com",
-        "body": {"Service": "profile_text_image_detection", "ServiceParameters": "{}"},
-        "nonce": "abc123",
-        "timestamp": "2026-01-01T00:00:00Z",
-    }
-    url, headers, payload = aliyun.sign_request(**kwargs)
-    _, headers_again, _ = aliyun.sign_request(**kwargs)
+class _FakeBody:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
 
-    assert url == "https://green-cip.cn-shanghai.aliyuncs.com/"
-    assert payload == b"Service=profile_text_image_detection&ServiceParameters=%7B%7D"
-    assert headers["authorization"].startswith("ACS3-HMAC-SHA256 Credential=AKID,")
-    assert "SignedHeaders=content-type;host;x-acs-action" in headers["authorization"]
-    # 同样输入必须得到同样签名，否则线上排障没法复现
-    assert headers["authorization"] == headers_again["authorization"]
+    def to_map(self) -> dict:
+        return self._payload
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict, status_code: int = 200) -> None:
+        self.body = _FakeBody(payload)
+        self.status_code = status_code
+
+
+class _FakeClient:
+    """只实现被调用的两个 async 方法，用来验证「我们怎么用 SDK」。"""
+
+    def __init__(self, submit_payload=None, result_payload=None, raises=None) -> None:
+        self._submit_payload = submit_payload
+        self._result_payload = result_payload
+        self._raises = raises
+        self.submit_request = None
+        self.result_request = None
+
+    async def multimodal_async_moderation_async(self, request):
+        self.submit_request = request
+        if self._raises:
+            raise self._raises
+        return _FakeResponse(self._submit_payload)
+
+    async def describe_multimodal_moderation_result_async(self, request):
+        self.result_request = request
+        if self._raises:
+            raise self._raises
+        return _FakeResponse(self._result_payload)
+
+
+async def test_submit_goes_through_sdk_and_parses_req_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """提交必须走官方 SDK，且 service / serviceParameters 与文档一致。"""
+    fake = _FakeClient(submit_payload={"Code": 200, "Data": {"ReqId": "REQ-9"}})
+    monkeypatch.setattr(aliyun, "build_client", lambda _config: fake)
+
+    result, latency = await aliyun.submit(
+        aliyun.ModerationSettings(), text="小安", image_urls=["https://cdn/a.png"]
+    )
+
+    assert result.req_id == "REQ-9"
+    assert latency >= 0
+    assert fake.submit_request.service == "profile_text_image_detection"
+    params = json.loads(fake.submit_request.service_parameters)
+    assert params["mainData"]["mainContent"] == "小安"
+    assert params["mainData"]["mainImages"] == [{"imageUrl": "https://cdn/a.png"}]
+
+
+async def test_result_query_uses_sdk_and_reads_pascal_case_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeClient(
+        result_payload={
+            "Code": 200,
+            "RequestId": "RID-9",
+            "Data": {
+                "ReqId": "REQ-9",
+                "RiskLevel": "high",
+                "MainData": {"Results": [{"Label": "sexual_suggestive"}]},
+            },
+        }
+    )
+    monkeypatch.setattr(aliyun, "build_client", lambda _config: fake)
+
+    result, _ = await aliyun.fetch_result(aliyun.ModerationSettings(), "REQ-9")
+
+    assert fake.result_request.req_id == "REQ-9"
+    assert result.risk_level == "high"
+    assert [label.label for label in result.labels] == ["sexual_suggestive"]
+
+
+async def test_sdk_exception_becomes_retryable_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SDK 抛错绝不能变成「审核通过」，必须向上抛且标记可重试。"""
+    fake = _FakeClient(raises=RuntimeError("connect timeout"))
+    monkeypatch.setattr(aliyun, "build_client", lambda _config: fake)
+
+    with pytest.raises(aliyun.AliyunModerationError) as excinfo:
+        await aliyun.submit(
+            aliyun.ModerationSettings(), text="小安", image_urls=[]
+        )
+    assert excinfo.value.retryable is True
 
 
 def test_cost_uses_image_count_and_text_units() -> None:
@@ -310,6 +383,45 @@ def test_cost_uses_image_count_and_text_units() -> None:
         aliyun.estimate_cost_micros(image_count=1, text_chars=1001, config=config)
         == 4500 + 2 * 2000
     )
+
+
+async def test_result_parses_documented_singular_result_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """官方返回结构是 `MainData.Result`（单数）。
+
+    这条用例盯一个真实踩过的坑：字段名写成 `Results` 时 RiskLevel 仍然正常，
+    但命中标签会静默变成空数组，后台队列就只能看到「高风险」却不知道为什么。
+    """
+    payload = {
+        "RequestId": "RID-1",
+        "Code": 200,
+        "Data": {
+            "ReqId": "REQ-1",
+            "RiskLevel": "high",
+            "MainData": {
+                "Result": [
+                    {"Label": "sexual_suggestive", "Description": "性暗示"},
+                    {"Label": "nonLabel", "Description": "未检测到违规"},
+                ]
+            },
+            "Usage": {"Total_tokens": 1039},
+        },
+    }
+
+    async def fake_invoke(_config, _action, _params):
+        return payload, 88
+
+    monkeypatch.setattr(aliyun, "_invoke", fake_invoke)
+    result, latency = await aliyun.fetch_result(aliyun.ModerationSettings(), "REQ-1")
+
+    assert latency == 88
+    assert result.risk_level == "high"
+    assert [label.label for label in result.labels] == [
+        "sexual_suggestive",
+        "nonLabel",
+    ]
+    assert result.labels[0].description == "性暗示"
 
 
 async def test_poll_approves_and_records_zero_cost_call(
@@ -434,7 +546,8 @@ async def test_name_change_degrades_when_storage_unavailable(
         aliyun_access_key_secret="SECRET",
     )
 
-    from fastapi import HTTPException, status as http_status
+    from fastapi import HTTPException
+    from fastapi import status as http_status
 
     def broken(_session):
         raise HTTPException(
