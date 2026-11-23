@@ -51,6 +51,8 @@ class AppUser(Base):
     password_hash: Mapped[str | None] = mapped_column(Text)
     password_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 注册请求来源 IP；会话 IP 另见 app_user_sessions.ip，两者不可互相替代。
+    registration_ip: Mapped[str | None] = mapped_column(INET)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

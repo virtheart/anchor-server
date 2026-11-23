@@ -256,7 +256,9 @@ async def test_resolve_user_links_existing_identity():
     db = StubSession([StubResult((stored, user))])
     identity = make_identity()
 
-    resolved, is_new = await app_oauth._resolve_user(db, identity, "19288304637")
+    resolved, is_new = await app_oauth._resolve_user(
+        db, identity, "19288304637", registration_ip="203.0.113.5"
+    )
 
     assert resolved is user
     assert is_new is False
@@ -269,7 +271,9 @@ async def test_resolve_user_reuses_account_by_phone():
     user = AppUser(id=uuid4(), phone="19288304637", display_name="Anchor 用户")
     db = StubSession([StubResult(None), StubResult(user)])
 
-    resolved, is_new = await app_oauth._resolve_user(db, make_identity(), "19288304637")
+    resolved, is_new = await app_oauth._resolve_user(
+        db, make_identity(), "19288304637", registration_ip="203.0.113.5"
+    )
 
     assert resolved is user
     assert is_new is False
@@ -283,10 +287,13 @@ async def test_resolve_user_reuses_account_by_phone():
 async def test_resolve_user_creates_account_on_first_login():
     db = StubSession([StubResult(None), StubResult(None)])
 
-    resolved, is_new = await app_oauth._resolve_user(db, make_identity(), "19288304637")
+    resolved, is_new = await app_oauth._resolve_user(
+        db, make_identity(), "19288304637", registration_ip="203.0.113.5"
+    )
 
     assert is_new is True
     assert resolved.phone == "19288304637"
+    assert resolved.registration_ip == "203.0.113.5"
     assert resolved.id is not None
     assert isinstance(db.added[0], AppUser)
     [identity_row] = db.added[1:]
@@ -358,7 +365,13 @@ async def test_one_click_issues_tokens(
         assert code == "code-123456"
         return make_identity()
 
-    async def resolve(db: Any, identity: XiaomiIdentity, phone: str) -> tuple[AppUser, bool]:
+    async def resolve(
+        db: Any,
+        identity: XiaomiIdentity,
+        phone: str,
+        *,
+        registration_ip: str | None = None,
+    ) -> tuple[AppUser, bool]:
         assert phone == "19288304637"
         return make_user(), True
 
@@ -447,7 +460,13 @@ async def test_one_click_rejects_disabled_user(
     async def fetch(config: XiaomiOAuthSettings, *, code: str) -> XiaomiIdentity:
         return make_identity()
 
-    async def resolve(db: Any, identity: XiaomiIdentity, phone: str) -> tuple[AppUser, bool]:
+    async def resolve(
+        db: Any,
+        identity: XiaomiIdentity,
+        phone: str,
+        *,
+        registration_ip: str | None = None,
+    ) -> tuple[AppUser, bool]:
         return make_user(status="disabled"), False
 
     monkeypatch.setattr(app_oauth, "get_xiaomi_settings", configured)

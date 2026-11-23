@@ -396,9 +396,12 @@ async def test_wechat_login_requires_account_when_identity_unbound(
 async def test_wechat_register_creates_user_and_identity(
     api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
+    account = make_ticket()
+    account.claims["profile"] = {"nickname": "微信小锚"}
+
     async def read(ticket: str) -> PendingOAuthAccount:
         assert ticket == TICKET
-        return make_ticket()
+        return account
 
     async def consume(ticket: str) -> None:
         assert ticket == TICKET
@@ -409,11 +412,17 @@ async def test_wechat_register_creates_user_and_identity(
     use_db(db)
 
     response = await api_client.post(
-        "/api/auth/oauth/wechat/register", json={"ticket": TICKET}
+        "/api/auth/oauth/wechat/register",
+        json={"ticket": TICKET},
+        headers={"x-real-ip": "198.51.100.7"},
     )
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["is_new_user"] is True
+    users = [obj for obj in db.added if isinstance(obj, AppUser)]
+    assert len(users) == 1
+    assert users[0].display_name == "微信小锚"
+    assert users[0].registration_ip == "198.51.100.7"
     identities = [obj for obj in db.added if isinstance(obj, AppUserIdentity)]
     assert len(identities) == 1
     assert identities[0].provider == "wechat"

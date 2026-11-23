@@ -23,6 +23,7 @@ from app.services.alipay_oauth import (
 from app.services.alipay_settings import get_alipay_settings
 from app.services.app_sessions import IssuedSession, issue_app_session
 from app.services.auth_settings import get_auth_policy
+from app.services.display_names import display_name_for
 from app.services.douyin_oauth import (
     DouyinIdentity,
     DouyinOAuthError,
@@ -421,7 +422,10 @@ async def xiaomi_one_click(
             detail="小米账号未返回手机号",
         )
 
-    user, is_new_user = await _resolve_user(db, identity, phone)
+    client_ip = get_client_ip(request)
+    user, is_new_user = await _resolve_user(
+        db, identity, phone, registration_ip=client_ip
+    )
     if user.status != "active":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="账号已被停用")
 
@@ -429,7 +433,7 @@ async def xiaomi_one_click(
         db,
         user,
         device_name=payload.device_name,
-        ip=get_client_ip(request),
+        ip=client_ip,
         user_agent=get_user_agent(request),
     )
     await db.commit()
@@ -498,6 +502,7 @@ async def _register_with_ticket(
     account = await _read_identity_ticket(ticket, provider=provider)
     label = _PROVIDER_LABELS[provider]
     now = datetime.now(UTC)
+    client_ip = get_client_ip(request)
     row = await _find_identity(db, provider, account.provider_user_id)
     if row is not None:
         stored, user = row
@@ -513,14 +518,17 @@ async def _register_with_ticket(
             db,
             user,
             device_name=device_name,
-            ip=get_client_ip(request),
+            ip=client_ip,
             user_agent=get_user_agent(request),
         )
         await db.commit()
         await consume_ticket(ticket)
         return _token_response(issued, user, is_new_user=False)
 
-    user = AppUser(display_name="Anchor 用户")
+    user = AppUser(
+        display_name=display_name_for(provider, account.claims),
+        registration_ip=client_ip,
+    )
     db.add(user)
     await db.flush()
     db.add(_identity_row(user.id, account, now))
@@ -537,7 +545,7 @@ async def _register_with_ticket(
         db,
         user,
         device_name=device_name,
-        ip=get_client_ip(request),
+        ip=client_ip,
         user_agent=get_user_agent(request),
     )
     await db.commit()
@@ -623,7 +631,11 @@ async def _bind_with_ticket(
 
 
 async def _resolve_user(
-    db: AsyncSession, identity: XiaomiIdentity, phone: str
+    db: AsyncSession,
+    identity: XiaomiIdentity,
+    phone: str,
+    *,
+    registration_ip: str | None,
 ) -> tuple[AppUser, bool]:
     now = datetime.now(UTC)
     result = await db.execute(
@@ -648,7 +660,11 @@ async def _resolve_user(
     user = result.scalar_one_or_none()
     is_new_user = user is None
     if user is None:
-        user = AppUser(phone=phone, display_name="Anchor 用户")
+        user = AppUser(
+            phone=phone,
+            display_name=display_name_for("xiaomi", identity.claims),
+            registration_ip=registration_ip,
+        )
         db.add(user)
         await db.flush()
 

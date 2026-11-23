@@ -18,6 +18,7 @@ from app.core.security import generate_session_token, hash_session_token
 from app.models.app_user import AppUser, AppUserSession
 from app.services.app_sessions import issue_app_session
 from app.services.auth_settings import get_auth_policy
+from app.services.display_names import display_name_for
 from app.services.email import EmailError, send_verification_code_email
 from app.services.otp import (
     OtpError,
@@ -124,6 +125,7 @@ async def login(
             detail="短信验证码登录暂未启用，请使用邮箱登录",
         )
 
+    client_ip = get_client_ip(request)
     try:
         target = normalize_otp_target(payload.channel, payload.target)
         await verify_code(channel=payload.channel, target=target, code=payload.code)
@@ -145,7 +147,8 @@ async def login(
         user = AppUser(
             phone=target if payload.channel == "phone" else None,
             email=target if payload.channel == "email" else None,
-            display_name="Anchor 用户",
+            display_name=display_name_for(None, None),
+            registration_ip=client_ip,
         )
         db.add(user)
         await db.flush()
@@ -157,7 +160,7 @@ async def login(
         db,
         user,
         device_name=payload.device_name,
-        ip=get_client_ip(request),
+        ip=client_ip,
         user_agent=get_user_agent(request),
     )
     await db.commit()

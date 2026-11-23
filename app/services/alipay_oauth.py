@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from json import JSONDecodeError
@@ -17,6 +18,8 @@ from app.services.alipay_settings import AlipayOAuthSettings
 
 ALIPAY_GATEWAY = "https://openapi.alipay.com/gateway.do"
 ALIPAY_SANDBOX_GATEWAY = "https://openapi-sandbox.dl.alipaydev.com/gateway.do"
+
+logger = logging.getLogger(__name__)
 
 _ERROR_MESSAGES = {
     "isv.code-invalid": "支付宝授权码无效，请重新登录",
@@ -129,12 +132,74 @@ async def fetch_identity(config: AlipayOAuthSettings, *, code: str) -> AlipayIde
     claims = dict(node)
     claims.pop("access_token", None)
     claims.pop("refresh_token", None)
+
+    # 昵称 / 头像属于「有更好、没有也能登录」的信息：失败不阻断登录。
+    profile = await _fetch_userinfo(config, access_token=access_token)
+    if profile is not None:
+        claims["profile"] = profile
+
     return AlipayIdentity(
         provider_user_id=provider_user_id,
         open_id=open_id,
         user_id=user_id or provider_user_id,
         claims=claims,
     )
+
+
+async def _fetch_userinfo(
+    config: AlipayOAuthSettings, *, access_token: str
+) -> dict[str, Any] | None:
+    """用授权令牌换昵称 / 头像；任何失败都只降级为空，不阻断登录。"""
+
+    params = {
+        "app_id": config.app_id,
+        "method": "alipay.user.info.share",
+        "format": "JSON",
+        "charset": "utf-8",
+        "sign_type": "RSA2",
+        "timestamp": datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S"),
+        "version": "1.0",
+        "auth_token": access_token,
+    }
+    params["sign"] = _sign(config.app_private_key or "", _sign_content(params))
+    gateway = ALIPAY_SANDBOX_GATEWAY if config.sandbox else ALIPAY_GATEWAY
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0), trust_env=False
+        ) as client:
+            response = await client.post(
+                gateway,
+                data=params,
+                headers={"Content-Type": "application/x-www-form-urlencoded;charset=utf-8"},
+            )
+        if response.status_code != 200:
+            logger.warning("alipay userinfo http status=%s", response.status_code)
+            return None
+
+        body = response.json()
+        if not isinstance(body, dict):
+            logger.warning("alipay userinfo returned unexpected body")
+            return None
+        node = body.get("alipay_user_info_share_response")
+        if not isinstance(node, dict):
+            logger.warning("alipay userinfo response node missing")
+            return None
+
+        _verify_response(config, response.text, "alipay_user_info_share_response")
+        if node.get("code") not in (None, "10000"):
+            logger.warning("alipay userinfo rejected: %s", _error_message(node))
+            return None
+
+        profile: dict[str, Any] = {}
+        for key in ("nick_name", "avatar", "gender", "province", "city"):
+            value = node.get(key)
+            if isinstance(value, str) and value.strip():
+                profile[key] = value.strip()
+        return profile or None
+    except (httpx.HTTPError, ValueError, AlipayOAuthError) as exc:
+        logger.warning("alipay userinfo unavailable: %s", exc)
+        return None
 
 
 def _error_message(node: dict[str, Any]) -> str:

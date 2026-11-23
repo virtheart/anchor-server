@@ -19,13 +19,15 @@ def _text(source: Any, *keys: str) -> str | None:
 def profile_of(provider: str, claims: dict[str, Any]) -> tuple[str | None, str | None]:
     """返回 (nickname, avatar_url)。"""
 
+    profile = claims.get("profile")
+    source = {**claims, **profile} if isinstance(profile, dict) else claims
+
     if provider == "wechat":
-        profile = claims.get("profile")
-        return _text(profile, "nickname"), _text(profile, "headimgurl", "headimgurl_large")
+        return _text(source, "nickname"), _text(source, "headimgurl", "headimgurl_large")
     if provider == "alipay":
-        return _text(claims, "nick_name", "nickname", "user_name"), _text(
-            claims, "avatar", "avatar_url"
+        return _text(source, "nick_name", "nickname", "user_name"), _text(
+            source, "avatar", "avatar_url"
         )
-    return _text(claims, "nickname", "nick_name"), _text(
-        claims, "avatar", "avatar_larger", "avatar_url"
+    return _text(source, "nickname", "nick_name"), _text(
+        source, "avatar", "avatar_larger", "avatar_url"
     )

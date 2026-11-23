@@ -41,8 +41,14 @@ class AppUserListItem(BaseModel):
     status: str
     cohort: str
     last_login_at: datetime | None
+    registration_ip: str | None
     created_at: datetime
     active_sessions: int
+
+    @field_validator("registration_ip", mode="before")
+    @classmethod
+    def stringify_registration_ip(cls, value: Any) -> str | None:
+        return str(value) if value is not None else None
 
 
 class AppUserList(BaseModel):
@@ -261,6 +267,7 @@ async def list_app_users(
             status=user.status,
             cohort=user.cohort,
             last_login_at=user.last_login_at,
+            registration_ip=user.registration_ip,
             created_at=user.created_at,
             active_sessions=counts.get(user.id, 0),
         )
@@ -335,6 +342,7 @@ async def update_app_user(
             status=user.status,
             cohort=user.cohort,
             last_login_at=user.last_login_at,
+            registration_ip=user.registration_ip,
             created_at=user.created_at,
             active_sessions=await _active_session_count(db, user.id),
         )
@@ -356,6 +364,7 @@ async def update_app_user(
         status=user.status,
         cohort=user.cohort,
         last_login_at=user.last_login_at,
+        registration_ip=user.registration_ip,
         created_at=user.created_at,
         active_sessions=await _active_session_count(db, user.id),
     )
@@ -605,6 +614,7 @@ async def get_app_user_detail(
         status=user.status,
         cohort=user.cohort,
         last_login_at=user.last_login_at,
+        registration_ip=user.registration_ip,
         created_at=user.created_at,
         active_sessions=await _active_session_count(db, user.id),
         profile=(

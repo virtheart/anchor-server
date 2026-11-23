@@ -69,14 +69,19 @@ def make_identity(**overrides: Any) -> AlipayIdentity:
     return AlipayIdentity(**values)
 
 
-def make_response(node: dict[str, Any] | None = None, error: dict[str, Any] | None = None):
+def make_response(
+    node: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+    *,
+    node_key: str = "alipay_system_oauth_token_response",
+):
     if error is not None:
         raw = json.dumps({"error_response": error}, ensure_ascii=False)
         return FakeResponse(200, raw, json.loads(raw))
     assert node is not None
     node_text = json.dumps(node, separators=(",", ":"), ensure_ascii=False)
     raw = (
-        '{"alipay_system_oauth_token_response":'
+        f'{{"{node_key}":'
         + node_text
         + ',"sign":"'
         + sign_text(node_text)
@@ -98,8 +103,9 @@ class FakeResponse:
 
 
 class FakeAsyncClient:
-    last_request: dict[str, Any] = {}
+    requests: list[dict[str, Any]] = []
     response: FakeResponse | None = None
+    responses: list[FakeResponse] = []
     error: Exception | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -112,17 +118,20 @@ class FakeAsyncClient:
         return None
 
     async def post(self, url: str, data: Any = None, headers: Any = None) -> FakeResponse:
-        type(self).last_request = {"url": url, "data": data, "headers": headers}
+        type(self).requests.append({"url": url, "data": data, "headers": headers})
         if type(self).error is not None:
             raise type(self).error
+        if type(self).responses:
+            return type(self).responses.pop(0)
         assert type(self).response is not None
         return type(self).response
 
 
 @pytest.fixture
 def fake_client(monkeypatch: pytest.MonkeyPatch) -> type[FakeAsyncClient]:
-    FakeAsyncClient.last_request = {}
+    FakeAsyncClient.requests = []
     FakeAsyncClient.response = None
+    FakeAsyncClient.responses = []
     FakeAsyncClient.error = None
     monkeypatch.setattr(alipay_oauth.httpx, "AsyncClient", FakeAsyncClient)
     return FakeAsyncClient
@@ -164,8 +173,8 @@ async def test_fetch_identity_exchanges_code(fake_client: type[FakeAsyncClient])
 
     identity = await fetch_identity(CONFIGURED, code="auth-code-123456")
 
-    assert fake_client.last_request["url"] == alipay_oauth.ALIPAY_GATEWAY
-    data = fake_client.last_request["data"]
+    assert fake_client.requests[0]["url"] == alipay_oauth.ALIPAY_GATEWAY
+    data = fake_client.requests[0]["data"]
     assert data["method"] == "alipay.system.oauth.token"
     assert data["grant_type"] == "authorization_code"
     assert data["code"] == "auth-code-123456"
@@ -174,6 +183,47 @@ async def test_fetch_identity_exchanges_code(fake_client: type[FakeAsyncClient])
     assert identity.open_id == "open-1"
     assert identity.user_id == "2088000000000001"
     assert "access_token" not in identity.claims
+
+
+async def test_fetch_identity_reads_userinfo_profile(fake_client: type[FakeAsyncClient]):
+    token_node = {
+        "access_token": "token-1",
+        "user_id": "2088000000000001",
+        "open_id": "open-1",
+    }
+    profile_node = {
+        "code": "10000",
+        "nick_name": "支付宝小二",
+        "avatar": "https://tfsimg.alipay.com/avatar.png",
+    }
+    fake_client.responses = [
+        make_response(token_node),
+        make_response(profile_node, node_key="alipay_user_info_share_response"),
+    ]
+
+    identity = await fetch_identity(CONFIGURED, code="auth-code-123456")
+
+    assert len(fake_client.requests) == 2
+    userinfo_request = fake_client.requests[1]["data"]
+    assert userinfo_request["method"] == "alipay.user.info.share"
+    assert userinfo_request["auth_token"] == "token-1"
+    assert "sign" in userinfo_request
+    assert identity.claims["profile"]["nick_name"] == "支付宝小二"
+    assert identity.claims["profile"]["avatar"] == "https://tfsimg.alipay.com/avatar.png"
+
+
+async def test_fetch_identity_userinfo_failure_does_not_block_login(
+    fake_client: type[FakeAsyncClient],
+):
+    fake_client.responses = [
+        make_response({"access_token": "token-1", "open_id": "open-1"}),
+        make_response(error={"code": "40002", "sub_code": "isv.permission-denied"}),
+    ]
+
+    identity = await fetch_identity(CONFIGURED, code="auth-code-123456")
+
+    assert identity.provider_user_id == "open-1"
+    assert "profile" not in identity.claims
 
 
 async def test_fetch_identity_uses_sandbox_gateway(fake_client: type[FakeAsyncClient]):
@@ -185,7 +235,7 @@ async def test_fetch_identity_uses_sandbox_gateway(fake_client: type[FakeAsyncCl
         CONFIGURED.model_copy(update={"sandbox": True}), code="auth-code-123456"
     )
 
-    assert fake_client.last_request["url"] == alipay_oauth.ALIPAY_SANDBOX_GATEWAY
+    assert fake_client.requests[0]["url"] == alipay_oauth.ALIPAY_SANDBOX_GATEWAY
 
 
 async def test_fetch_identity_falls_back_to_user_id(fake_client: type[FakeAsyncClient]):
@@ -524,12 +574,16 @@ async def test_alipay_login_rejects_disabled_user(
 async def test_alipay_register_creates_user_and_identity(
     api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    stub_ticket(monkeypatch)
+    account = make_ticket()
+    account.claims["profile"] = {"nick_name": "支付宝小二"}
+    stub_ticket(monkeypatch, account)
     db = StubDb([StubResult(None)])
     use_db(db)
 
     response = await api_client.post(
-        "/api/auth/oauth/alipay/register", json={"ticket": TICKET}
+        "/api/auth/oauth/alipay/register",
+        json={"ticket": TICKET},
+        headers={"x-real-ip": "203.0.113.9"},
     )
 
     assert response.status_code == status.HTTP_200_OK
@@ -539,6 +593,8 @@ async def test_alipay_register_creates_user_and_identity(
     users = [obj for obj in db.added if isinstance(obj, AppUser)]
     identities = [obj for obj in db.added if isinstance(obj, AppUserIdentity)]
     assert len(users) == 1
+    assert users[0].display_name == "支付宝小二"
+    assert users[0].registration_ip == "203.0.113.9"
     assert len(identities) == 1
     identity = identities[0]
     assert identity.provider == "alipay"
