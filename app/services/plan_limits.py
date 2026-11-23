@@ -11,11 +11,13 @@ Pro 为一次买断，`active_membership` 对 lifetime 成员始终返回记录�
 
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.app_user import AppUserProfile
 from app.models.task import Task
 from app.services import free_limits_settings, membership
 
@@ -48,18 +50,70 @@ async def ensure_pro(db: AsyncSession, user_id: UUID, feature: str) -> None:
         raise pro_required(feature)
 
 
+async def _active_reminder_slots(
+    db: AsyncSession,
+    user_id: UUID,
+    *,
+    exclude_task_id: UUID | None,
+    moment: datetime,
+) -> int:
+    """单日任务每个 1 个名额；区间任务从今天起每天各 1 个名额（不含开始日）。"""
+    conditions = [
+        Task.app_user_id == user_id,
+        Task.deleted_at.is_(None),
+        Task.completed_at.is_(None),
+        Task.skipped_at.is_(None),
+        Task.remind_at.is_not(None),
+        Task.remind_at >= moment,
+    ]
+    if exclude_task_id is not None:
+        conditions.append(Task.id != exclude_task_id)
+    count = await db.scalar(select(func.count()).select_from(Task).where(*conditions)) or 0
+
+    profile = await db.get(AppUserProfile, user_id)
+    timezone_name = profile.timezone if profile is not None else None
+    try:
+        zone = ZoneInfo(timezone_name or "Asia/Shanghai")
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("Asia/Shanghai")
+    today = moment.astimezone(zone).date()
+
+    span_tasks = await db.scalars(
+        select(Task).where(
+            Task.app_user_id == user_id,
+            Task.end_on.is_not(None),
+            Task.reminder != "none",
+            Task.deleted_at.is_(None),
+            Task.completed_at.is_(None),
+            Task.skipped_at.is_(None),
+        )
+    )
+    for task in span_tasks:
+        if task.id == exclude_task_id or task.scheduled_on is None:
+            continue
+        if task.end_on is None or task.end_on < today:
+            continue
+        first = max(task.scheduled_on + timedelta(days=1), today)
+        if first <= task.end_on:
+            count += (task.end_on - first).days + 1
+    return count
+
+
 async def ensure_reminder_capacity(
     db: AsyncSession,
     user_id: UUID,
     *,
     exclude_task_id: UUID | None = None,
     now: datetime | None = None,
+    additional: int = 1,
 ) -> None:
     """免费用户可保留的进行中提醒数量由后台「免费权益」设置决定。
 
-    Pro 用户不受限。计数口径：未完成、未删除、触发时间在未来且带提醒的任务。
+    Pro 用户不受限。[additional] 是本次操作要新增的名额数，跨天任务每天算 1 个。
     """
     if await is_pro(db, user_id):
+        return
+    if additional <= 0:
         return
 
     config = await free_limits_settings.get_free_limits_settings(db)
@@ -78,16 +132,7 @@ async def ensure_reminder_capacity(
     if limit <= 0:
         raise _rejected()
 
-    conditions = [
-        Task.app_user_id == user_id,
-        Task.deleted_at.is_(None),
-        Task.completed_at.is_(None),
-        Task.skipped_at.is_(None),
-        Task.remind_at.is_not(None),
-        Task.remind_at >= (now or datetime.now(UTC)),
-    ]
-    if exclude_task_id is not None:
-        conditions.append(Task.id != exclude_task_id)
-    count = await db.scalar(select(func.count()).select_from(Task).where(*conditions))
-    if (count or 0) >= limit:
+    moment = now or datetime.now(UTC)
+    used = await _active_reminder_slots(db, user_id, exclude_task_id=exclude_task_id, moment=moment)
+    if used + additional > limit:
         raise _rejected()

@@ -141,7 +141,11 @@ async def recompute_user_reminders(
     )
     for task in tasks:
         task.remind_at = compute_remind_at(
-            task.scheduled_on, task.scheduled_time, task.reminder, zone, window
+            task.scheduled_on,
+            task.daily_reminder_time or task.scheduled_time,
+            task.reminder,
+            zone,
+            window,
         )
 
 
@@ -170,9 +174,6 @@ async def process_due_reminders(*, now: datetime | None = None) -> int:
                 .limit(200)
             )
         ).all()
-        if not due_tasks:
-            return 0
-
         values = [
             {
                 "app_user_id": task.app_user_id,
@@ -185,6 +186,72 @@ async def process_due_reminders(*, now: datetime | None = None) -> int:
             }
             for task in due_tasks
         ]
+
+        # 区间任务：开始日用 Task.remind_at，后续每天在这里按用户时区算一次。
+        span_rows = (
+            await db.execute(
+                select(
+                    Task,
+                    AppUserProfile.timezone,
+                    AppUserProfile.quiet_hours_enabled,
+                    AppUserProfile.quiet_hours_start,
+                    AppUserProfile.quiet_hours_end,
+                )
+                .join(AppUser, AppUser.id == Task.app_user_id)
+                .outerjoin(AppUserProfile, AppUserProfile.app_user_id == Task.app_user_id)
+                .where(
+                    Task.end_on.is_not(None),
+                    Task.scheduled_on.is_not(None),
+                    Task.end_on > Task.scheduled_on,
+                    Task.reminder != "none",
+                    Task.completed_at.is_(None),
+                    Task.skipped_at.is_(None),
+                    Task.deleted_at.is_(None),
+                    AppUser.status == "active",
+                    func.coalesce(AppUserProfile.task_reminders_enabled, True).is_(True),
+                )
+                .limit(500)
+            )
+        ).all()
+        for task, timezone_name, quiet_enabled, quiet_start, quiet_end in span_rows:
+            try:
+                zone = ZoneInfo(timezone_name or FALLBACK_TIMEZONE)
+            except (ZoneInfoNotFoundError, ValueError):
+                zone = ZoneInfo(FALLBACK_TIMEZONE)
+            window = (
+                (quiet_start, quiet_end) if quiet_enabled and quiet_start != quiet_end else None
+            )
+            day = cutoff.astimezone(zone).date()
+            last_day = moment.astimezone(zone).date()
+            while day <= last_day:
+                if task.scheduled_on < day <= task.end_on:
+                    remind_at = compute_remind_at(
+                        day,
+                        task.daily_reminder_time or task.scheduled_time,
+                        task.reminder,
+                        timezone_name or FALLBACK_TIMEZONE,
+                        window,
+                    )
+                    if remind_at is not None and cutoff <= remind_at <= moment:
+                        values.append(
+                            {
+                                "app_user_id": task.app_user_id,
+                                "task_id": task.id,
+                                "kind": "task_reminder",
+                                "title": "任务提醒",
+                                "body": task.title,
+                                "scheduled_for": remind_at,
+                                "dedupe_key": (
+                                    f"task_reminder:{task.id}:"
+                                    f"{day.isoformat()}:{remind_at.isoformat()}"
+                                ),
+                            }
+                        )
+                day += timedelta(days=1)
+
+        if not values:
+            return 0
+
         inserted = (
             (
                 await db.execute(

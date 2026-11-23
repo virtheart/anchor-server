@@ -1,6 +1,7 @@
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
@@ -75,6 +76,9 @@ class TaskOut(BaseModel):
     reminder: str
     remind_at_place: bool
     remind_at: datetime | None
+    end_on: date | None = None
+    daily_reminder_time: str | None = None
+    daily_reminds: list[datetime] = Field(default_factory=list)
     repeat_kind: str
     repeat_weekdays: list[int]
     repeat_end: str
@@ -120,6 +124,10 @@ class TaskOut(BaseModel):
             reminder=task.reminder,
             remind_at_place=task.remind_at_place,
             remind_at=task.remind_at,
+            end_on=task.end_on,
+            daily_reminder_time=(
+                task.daily_reminder_time.strftime("%H:%M") if task.daily_reminder_time else None
+            ),
             repeat_kind=task.repeat_kind,
             repeat_weekdays=list(task.repeat_weekdays),
             repeat_end=task.repeat_end,
@@ -189,11 +197,7 @@ class ProjectOut(BaseModel):
             due_on=project.due_on,
             position=project.position,
             my_role=my_role,
-            shared=(
-                my_role != "owner"
-                or member_count > 1
-                or pending_invite_count > 0
-            ),
+            shared=(my_role != "owner" or member_count > 1 or pending_invite_count > 0),
             member_count=member_count,
             pending_invite_count=pending_invite_count,
             task_count=task_count,
@@ -266,6 +270,8 @@ class _TaskPayload(BaseModel):
     section_id: UUID | None = None
     priority: int | None = Field(default=None, ge=1, le=4)
     scheduled_on: date | None = None
+    end_on: date | None = None
+    daily_reminder_time: time | None = None
     scheduled_time: time | None = None
     duration_minutes: int | None = Field(default=None, ge=5, le=1440)
     today_group: TodayGroup | None = None
@@ -338,9 +344,82 @@ class TaskUpdate(_TaskPayload):
     scope: EditScope = "this"
 
 
+MAX_SPAN_DAYS = 90
+
+
 def _validate_schedule(scheduled_on: date | None, scheduled_time: time | None) -> None:
     if scheduled_time is not None and scheduled_on is None:
         raise _bad_request("设置具体时间时必须同时选择日期")
+
+
+def _validate_span(
+    *,
+    scheduled_on: date | None,
+    end_on: date | None,
+    daily_reminder_time: time | None,
+    repeat_kind: str,
+    series_id: UUID | None = None,
+) -> None:
+    if end_on is None:
+        if daily_reminder_time is not None:
+            raise _bad_request("每日提醒时间需要任务有结束日期")
+        return
+    if scheduled_on is None:
+        raise _bad_request("区间任务必须选择开始日期")
+    if end_on < scheduled_on:
+        raise _bad_request("结束日期不能早于开始日期")
+    if (end_on - scheduled_on).days + 1 > MAX_SPAN_DAYS:
+        raise _bad_request(f"任务区间最多 {MAX_SPAN_DAYS} 天")
+    if daily_reminder_time is not None and scheduled_on is None:
+        raise _bad_request("每日提醒时间需要任务有开始日期")
+    if repeat_kind != "never":
+        raise _bad_request("区间任务暂不支持重复规则")
+    if series_id is not None:
+        raise _bad_request("重复任务系列不能改成区间任务")
+
+
+def _span_reminder_time(task: Task) -> time | None:
+    return task.daily_reminder_time or task.scheduled_time
+
+
+def _span_day_count(task: Task, *, today: date) -> int:
+    """任务从今天（不含开始日）起还剩多少个未来提醒名额。"""
+    if task.end_on is None or task.reminder == "none" or task.completed_at is not None:
+        return 0
+    if task.skipped_at is not None or task.deleted_at is not None:
+        return 0
+    if task.scheduled_on is None or task.end_on < today:
+        return 0
+    first = max(task.scheduled_on + timedelta(days=1), today)
+    if first > task.end_on:
+        return 0
+    return (task.end_on - first).days + 1
+
+
+async def _task_out(db: AsyncSession, task: Task, *, user_id: UUID) -> TaskOut:
+    out = TaskOut.from_model(task)
+    if (
+        task.end_on is not None
+        and task.reminder != "none"
+        and task.scheduled_on is not None
+        and task.completed_at is None
+        and task.skipped_at is None
+    ):
+        timezone, quiet_window = await _user_reminder_prefs(db, user_id)
+        try:
+            zone = ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("Asia/Shanghai")
+        today = datetime.now(UTC).astimezone(zone).date()
+        first = max(task.scheduled_on + timedelta(days=1), today)
+        reminder_time = _span_reminder_time(task)
+        out.daily_reminds = [
+            compute_remind_at(day, reminder_time, task.reminder, timezone, quiet_window)
+            for day in (today + timedelta(days=offset) for offset in range(MAX_SPAN_DAYS))
+            if first <= day <= task.end_on
+        ]
+        out.daily_reminds = [item for item in out.daily_reminds if item is not None]
+    return out
 
 
 def _normalise_repeat(
@@ -645,9 +724,7 @@ async def _resolve_project_section(
             raise _bad_request("分区必须属于一个项目")
         return None, None
 
-    access = await sharing_service.project_access(
-        db, user_id, project_id, minimum="editor"
-    )
+    access = await sharing_service.project_access(db, user_id, project_id, minimum="editor")
     if section_id is not None:
         section = await db.get(ProjectSection, section_id)
         if section is None or section.project_id != access.project.id:
@@ -660,9 +737,7 @@ async def _resolve_project_section(
 
 async def _reload_project(db: AsyncSession, user_id: UUID, project_id: UUID) -> Project:
     db.expire_all()
-    return (
-        await sharing_service.project_access(db, user_id, project_id)
-    ).project
+    return (await sharing_service.project_access(db, user_id, project_id)).project
 
 
 async def _accessible_task(db: AsyncSession, user_id: UUID, task_id: UUID) -> Task:
@@ -701,16 +776,12 @@ async def _resolve_assignee(
 ) -> UUID | None:
     if assignee_id is None:
         return None
-    if not await sharing_service.assignee_allowed(
-        db, task_user_id, project_id, assignee_id
-    ):
+    if not await sharing_service.assignee_allowed(db, task_user_id, project_id, assignee_id):
         raise _bad_request("负责人必须是项目成员")
     return assignee_id
 
 
-async def _notify_task_assignment(
-    db: AsyncSession, *, actor: AppUser, task: Task
-) -> None:
+async def _notify_task_assignment(db: AsyncSession, *, actor: AppUser, task: Task) -> None:
     assignee_id = task.assignee_user_id
     if assignee_id is None or assignee_id == actor.id:
         return
@@ -723,9 +794,7 @@ async def _notify_task_assignment(
         return
     project_name = None
     if task.project_id is not None:
-        project_name = await db.scalar(
-            select(Project.name).where(Project.id == task.project_id)
-        )
+        project_name = await db.scalar(select(Project.name).where(Project.id == task.project_id))
     body = f"{actor.display_name} 指派给你任务「{task.title}」"
     if project_name:
         body = f"{actor.display_name} 在项目「{project_name}」中指派给你任务「{task.title}」"
@@ -769,9 +838,7 @@ async def _clear_other_highlights(
     )
 
 
-async def _project_counts(
-    db: AsyncSession, project_ids: list[UUID]
-) -> dict[UUID, tuple[int, int]]:
+async def _project_counts(db: AsyncSession, project_ids: list[UUID]) -> dict[UUID, tuple[int, int]]:
     if not project_ids:
         return {}
     result = await db.execute(
@@ -793,9 +860,7 @@ async def _project_counts(
     }
 
 
-async def _project_member_counts(
-    db: AsyncSession, project_ids: list[UUID]
-) -> dict[UUID, int]:
+async def _project_member_counts(db: AsyncSession, project_ids: list[UUID]) -> dict[UUID, int]:
     if not project_ids:
         return {}
     result = await db.execute(
@@ -806,9 +871,7 @@ async def _project_member_counts(
     return {project_id: int(count) for project_id, count in result.all()}
 
 
-async def _project_invite_counts(
-    db: AsyncSession, project_ids: list[UUID]
-) -> dict[UUID, int]:
+async def _project_invite_counts(db: AsyncSession, project_ids: list[UUID]) -> dict[UUID, int]:
     if not project_ids:
         return {}
     result = await db.execute(
@@ -895,9 +958,7 @@ async def update_project(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> ProjectOut:
-    access = await sharing_service.project_access(
-        db, auth.user.id, project_id, minimum="owner"
-    )
+    access = await sharing_service.project_access(db, auth.user.id, project_id, minimum="owner")
     project = access.project
     data = payload.model_dump(exclude_unset=True)
     for field, value in data.items():
@@ -927,9 +988,7 @@ async def delete_project(
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> Response:
-    access = await sharing_service.project_access(
-        db, auth.user.id, project_id, minimum="owner"
-    )
+    access = await sharing_service.project_access(db, auth.user.id, project_id, minimum="owner")
     project = access.project
     now = datetime.now(UTC)
     project.deleted_at = now
@@ -976,7 +1035,20 @@ async def list_tasks(
         await sharing_service.project_access(db, auth.user.id, project_id)
         conditions.append(Task.project_id == project_id)
     else:
-        conditions.append(Task.app_user_id == auth.user.id)
+        # 默认列表要看「我创建的」+「指派给我且我仍是项目成员的任务」。
+        conditions.append(
+            or_(
+                Task.app_user_id == auth.user.id,
+                and_(
+                    Task.assignee_user_id == auth.user.id,
+                    Task.project_id.in_(
+                        select(ProjectMember.project_id).where(
+                            ProjectMember.app_user_id == auth.user.id
+                        )
+                    ),
+                ),
+            )
+        )
         if unprojected:
             conditions.append(Task.project_id.is_(None))
     if completed is not None:
@@ -984,9 +1056,14 @@ async def list_tasks(
             Task.completed_at.is_not(None) if completed else Task.completed_at.is_(None)
         )
     if scheduled_on is not None:
-        conditions.append(Task.scheduled_on == scheduled_on)
+        conditions.append(
+            and_(
+                Task.scheduled_on <= scheduled_on,
+                or_(Task.end_on.is_(None), Task.end_on >= scheduled_on),
+            )
+        )
     if scheduled_from is not None:
-        conditions.append(Task.scheduled_on >= scheduled_from)
+        conditions.append(func.coalesce(Task.end_on, Task.scheduled_on) >= scheduled_from)
     if scheduled_to is not None:
         conditions.append(Task.scheduled_on <= scheduled_to)
     if untriaged is not None:
@@ -1010,7 +1087,7 @@ async def list_tasks(
         )
         .limit(limit)
     )
-    return [TaskOut.from_model(task) for task in result.scalars().all()]
+    return [await _task_out(db, task, user_id=auth.user.id) for task in result.scalars().all()]
 
 
 @router.get("/tasks/{task_id}", response_model=TaskOut)
@@ -1020,7 +1097,7 @@ async def get_task(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> TaskOut:
     task = await _accessible_task(db, auth.user.id, task_id)
-    return TaskOut.from_model(task)
+    return await _task_out(db, task, user_id=auth.user.id)
 
 
 @router.post("/tasks", response_model=TaskOut, status_code=status.HTTP_201_CREATED)
@@ -1039,9 +1116,15 @@ async def create_task(
         if existing is not None:
             if existing.deleted_at is not None:
                 raise _bad_request("该请求已用于一条已删除任务")
-            return TaskOut.from_model(existing)
+            return await _task_out(db, existing, user_id=auth.user.id)
 
     _validate_schedule(payload.scheduled_on, payload.scheduled_time)
+    _validate_span(
+        scheduled_on=payload.scheduled_on,
+        end_on=payload.end_on,
+        daily_reminder_time=payload.daily_reminder_time,
+        repeat_kind=payload.repeat_kind,
+    )
     weekdays, repeat_end_on, repeat_count = _normalise_repeat(
         kind=payload.repeat_kind,
         weekdays=payload.repeat_weekdays,
@@ -1075,15 +1158,31 @@ async def create_task(
     )
     now = datetime.now(UTC)
     timezone, quiet_window = await _user_reminder_prefs(db, auth.user.id)
+    reminder_time = payload.daily_reminder_time or payload.scheduled_time
     remind_at = compute_remind_at(
         payload.scheduled_on,
-        payload.scheduled_time,
+        reminder_time,
         payload.reminder,
         timezone,
         quiet_window,
     )
+    slots = 0
     if remind_at is not None and remind_at >= now:
-        await plan_limits.ensure_reminder_capacity(db, auth.user.id, now=now)
+        slots += 1
+    if (
+        payload.end_on is not None
+        and payload.scheduled_on is not None
+        and payload.reminder != "none"
+    ):
+        try:
+            local_zone = ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            local_zone = ZoneInfo("Asia/Shanghai")
+        first = max(payload.scheduled_on + timedelta(days=1), now.astimezone(local_zone).date())
+        if first <= payload.end_on:
+            slots += (payload.end_on - first).days + 1
+    if slots:
+        await plan_limits.ensure_reminder_capacity(db, auth.user.id, now=now, additional=slots)
     task = Task(
         app_user_id=auth.user.id,
         project_id=project_id,
@@ -1094,6 +1193,8 @@ async def create_task(
         today_group=payload.today_group,
         is_highlighted=bool(payload.is_highlighted),
         scheduled_on=payload.scheduled_on,
+        end_on=payload.end_on,
+        daily_reminder_time=payload.daily_reminder_time,
         scheduled_time=payload.scheduled_time,
         duration_minutes=payload.duration_minutes,
         reminder=payload.reminder,
@@ -1137,7 +1238,8 @@ async def create_task(
     await db.commit()
     await search_events.task_changed(task.id, series_ids={task.series_id})
     await _notify_task_assignment(db, actor=auth.user, task=task)
-    return TaskOut.from_model(await _reload_task(db, auth.user.id, task.id))
+    user_id = auth.user.id
+    return await _task_out(db, await _reload_task(db, user_id, task.id), user_id=user_id)
 
 
 @router.patch("/tasks/{task_id}", response_model=TaskOut)
@@ -1214,6 +1316,19 @@ async def update_task(
     if repeat_end_on is not None and final_on is not None and repeat_end_on < final_on:
         raise _bad_request("重复结束日期不能早于开始日期")
 
+    final_end = data.get("end_on", task.end_on)
+    final_daily_time = data.get("daily_reminder_time", task.daily_reminder_time)
+    if "scheduled_on" in data and final_on is None:
+        final_end = None
+        final_daily_time = None
+    _validate_span(
+        scheduled_on=final_on,
+        end_on=final_end,
+        daily_reminder_time=final_daily_time,
+        repeat_kind=kind,
+        series_id=task.series_id,
+    )
+
     recurrence_changed = (
         kind != task.repeat_kind
         or sorted(weekdays) != sorted(task.repeat_weekdays)
@@ -1243,10 +1358,15 @@ async def update_task(
     task.repeat_count = repeat_count
     if "scheduled_on" in data and final_on is None:
         task.scheduled_time = None
+        task.end_on = None
+        task.daily_reminder_time = None
+    else:
+        task.end_on = final_end
+        task.daily_reminder_time = final_daily_time
     timezone, quiet_window = await _user_reminder_prefs(db, auth.user.id)
     task.remind_at = compute_remind_at(
         task.scheduled_on,
-        task.scheduled_time,
+        task.daily_reminder_time or task.scheduled_time,
         task.reminder,
         timezone,
         quiet_window,
@@ -1263,26 +1383,33 @@ async def update_task(
             task.completed_at = None
     if triaged is not None:
         task.triaged_at = now if triaged else None
-    if (
-        task.remind_at is not None
-        and task.remind_at >= now
-        and task.completed_at is None
-        and task.skipped_at is None
-    ):
-        await plan_limits.ensure_reminder_capacity(
-            db, task.app_user_id, exclude_task_id=task.id, now=now
-        )
+    if task.completed_at is None and task.skipped_at is None:
+        slots = 0
+        if task.remind_at is not None and task.remind_at >= now:
+            slots += 1
+        if task.end_on is not None and task.scheduled_on is not None and task.reminder != "none":
+            try:
+                local_zone = ZoneInfo(timezone)
+            except (ZoneInfoNotFoundError, ValueError):
+                local_zone = ZoneInfo("Asia/Shanghai")
+            first = max(task.scheduled_on + timedelta(days=1), now.astimezone(local_zone).date())
+            if first <= task.end_on:
+                slots += (task.end_on - first).days + 1
+        if slots:
+            await plan_limits.ensure_reminder_capacity(
+                db,
+                task.app_user_id,
+                exclude_task_id=task.id,
+                now=now,
+                additional=slots,
+            )
     if task.is_highlighted:
-        await _clear_other_highlights(
-            db, task.app_user_id, task.scheduled_on, keep_id=task.id
-        )
+        await _clear_other_highlights(db, task.app_user_id, task.scheduled_on, keep_id=task.id)
 
     # 重复设置是系列级字段；只要进了重复分支，就必须同步模板并重算未完成的下一次。
     current_series: TaskSeries | None = None
     if task.series_id is not None:
-        current_series = await db.scalar(
-            select(TaskSeries).where(TaskSeries.id == task.series_id)
-        )
+        current_series = await db.scalar(select(TaskSeries).where(TaskSeries.id == task.series_id))
         if current_series is not None and current_series.deleted_at is not None:
             current_series = None
 
@@ -1312,9 +1439,7 @@ async def update_task(
             start_on=final_on if recurrence_changed else None,
         )
         await db.flush()
-        await _regenerate_pending_occurrence(
-            db, current_series, now=now, keep_id=task.id
-        )
+        await _regenerate_pending_occurrence(db, current_series, now=now, keep_id=task.id)
     elif task.occurrence_on is None or task.occurrence_index is None:
         task.occurrence_on = final_on or date.today()
         task.occurrence_index = 1
@@ -1393,12 +1518,8 @@ async def update_task(
             kind="schedule_changed",
             summary="调整了时间",
             data={
-                "scheduled_on": task.scheduled_on.isoformat()
-                if task.scheduled_on
-                else None,
-                "scheduled_time": task.scheduled_time.isoformat()
-                if task.scheduled_time
-                else None,
+                "scheduled_on": task.scheduled_on.isoformat() if task.scheduled_on else None,
+                "scheduled_time": task.scheduled_time.isoformat() if task.scheduled_time else None,
             },
         )
     if (
@@ -1412,12 +1533,11 @@ async def update_task(
         )
 
     await db.commit()
-    await search_events.task_changed(
-        task.id, series_ids={previous_series_id, task.series_id}
-    )
+    await search_events.task_changed(task.id, series_ids={previous_series_id, task.series_id})
     if task.assignee_user_id is not None and task.assignee_user_id != previous_assignee:
         await _notify_task_assignment(db, actor=auth.user, task=task)
-    return TaskOut.from_model(await _reload_task(db, auth.user.id, task.id))
+    user_id = auth.user.id
+    return await _task_out(db, await _reload_task(db, user_id, task.id), user_id=user_id)
 
 
 @router.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT)

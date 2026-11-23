@@ -12,6 +12,8 @@ from app.core.app_tokens import create_access_token
 from app.core.db import SessionLocal, engine
 from app.models.app_user import AppUser, AppUserSession
 from app.models.membership import AppUserMembership
+from app.models.sharing import ProjectMember
+from app.models.task import Project, Task
 
 
 @pytest.fixture(autouse=True)
@@ -894,3 +896,149 @@ async def test_free_plan_limits_active_reminders(
         reminder="at_time",
     )
     assert created["remind_at"] is not None
+
+
+async def test_span_task_appears_on_each_day_with_daily_reminders(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    start = date.today() + timedelta(days=1)
+    end = start + timedelta(days=2)
+    task = await _create_task(
+        client,
+        user.headers,
+        title="三天区间任务",
+        scheduled_on=start.isoformat(),
+        end_on=end.isoformat(),
+        scheduled_time="09:00",
+        daily_reminder_time="08:30",
+        reminder="at_time",
+    )
+    assert task["end_on"] == end.isoformat()
+    assert task["daily_reminder_time"] == "08:30"
+    assert len(task["daily_reminds"]) == 2
+
+    middle = await client.get(
+        "/api/app/tasks",
+        headers=user.headers,
+        params={"scheduled_on": (start + timedelta(days=1)).isoformat()},
+    )
+    assert middle.status_code == 200
+    assert task["id"] in {item["id"] for item in middle.json()}
+
+    done = await client.patch(
+        f"/api/app/tasks/{task['id']}", headers=user.headers, json={"done": True}
+    )
+    assert done.status_code == 200, done.text
+    assert done.json()["daily_reminds"] == []
+
+
+async def test_span_task_rejects_invalid_ranges(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    start = date.today() + timedelta(days=1)
+    bad_range = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "非法区间",
+            "scheduled_on": start.isoformat(),
+            "end_on": (start - timedelta(days=1)).isoformat(),
+        },
+    )
+    assert bad_range.status_code == 422
+
+    too_long = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "区间过长",
+            "scheduled_on": start.isoformat(),
+            "end_on": (start + timedelta(days=90)).isoformat(),
+        },
+    )
+    assert too_long.status_code == 422
+
+    repeated = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "区间加重复",
+            "scheduled_on": start.isoformat(),
+            "end_on": (start + timedelta(days=2)).isoformat(),
+            "repeat_kind": "daily",
+        },
+    )
+    assert repeated.status_code == 422
+
+
+async def test_span_days_consume_free_reminder_slots(
+    client: httpx.AsyncClient,
+    user: TaskTestUser,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import free_limits_settings
+
+    async def _small_limit(session: object) -> free_limits_settings.FreeLimitsSettings:
+        return free_limits_settings.FreeLimitsSettings(active_reminder_limit=3)
+
+    monkeypatch.setattr(
+        free_limits_settings, "get_free_limits_settings", _small_limit
+    )
+
+    start = date.today() + timedelta(days=1)
+    span = await _create_task(
+        client,
+        user.headers,
+        title="占满额度的区间任务",
+        scheduled_on=start.isoformat(),
+        end_on=(start + timedelta(days=2)).isoformat(),
+        scheduled_time="09:00",
+        reminder="at_time",
+    )
+    assert len(span["daily_reminds"]) == 2
+
+    rejected = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "超额提醒",
+            "scheduled_on": start.isoformat(),
+            "scheduled_time": "10:00",
+            "reminder": "at_time",
+        },
+    )
+    assert rejected.status_code == 403
+    assert rejected.json()["detail"]["code"] == "reminder_limit_reached"
+
+
+async def test_assigned_task_appears_in_default_list(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    async with SessionLocal() as db:
+        other = AppUser(email=f"other-{uuid4().hex}@example.com", display_name="Other")
+        db.add(other)
+        await db.flush()
+        project = Project(app_user_id=user.id, name="Shared", color="blue", icon="hash")
+        db.add(project)
+        await db.flush()
+        db.add(
+            ProjectMember(
+                project_id=project.id,
+                app_user_id=user.id,
+                role="owner",
+            )
+        )
+        db.add(
+            Task(
+                app_user_id=other.id,
+                project_id=project.id,
+                assignee_user_id=user.id,
+                title="指派给我的任务",
+                scheduled_on=date.today(),
+                reminder="none",
+            )
+        )
+        await db.commit()
+
+    tasks = await _list_tasks(client, user.headers)
+    assert any(item["title"] == "指派给我的任务" for item in tasks)

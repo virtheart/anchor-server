@@ -225,6 +225,14 @@ class Task(Base):
             name="ck_tasks_scheduled_time_requires_date",
         ),
         CheckConstraint(
+            "end_on IS NULL OR (scheduled_on IS NOT NULL AND end_on >= scheduled_on)",
+            name="ck_tasks_end_on_after_start",
+        ),
+        CheckConstraint(
+            "daily_reminder_time IS NULL OR scheduled_on IS NOT NULL",
+            name="ck_tasks_daily_reminder_time_requires_date",
+        ),
+        CheckConstraint(
             "duration_minutes IS NULL OR duration_minutes BETWEEN 5 AND 1440",
             name="ck_tasks_duration_minutes",
         ),
@@ -241,9 +249,7 @@ class Task(Base):
             name="ck_tasks_occurrence_index",
         ),
         UniqueConstraint("app_user_id", "client_request_id", name="uq_tasks_user_client_request"),
-        UniqueConstraint(
-            "series_id", "occurrence_index", name="uq_tasks_series_occurrence"
-        ),
+        UniqueConstraint("series_id", "occurrence_index", name="uq_tasks_series_occurrence"),
         UniqueConstraint("series_id", "occurrence_on", name="uq_tasks_series_occurrence_on"),
         Index(
             "ix_tasks_user_active_schedule",
@@ -254,12 +260,17 @@ class Task(Base):
         ),
         Index("ix_tasks_user_project", "app_user_id", "project_id", "deleted_at"),
         Index(
+            "ix_tasks_span_range",
+            "app_user_id",
+            "scheduled_on",
+            "end_on",
+            postgresql_where=text("end_on IS NOT NULL AND deleted_at IS NULL"),
+        ),
+        Index(
             "ix_tasks_user_completed_at",
             "app_user_id",
             "completed_at",
-            postgresql_where=text(
-                "completed_at IS NOT NULL AND deleted_at IS NULL"
-            ),
+            postgresql_where=text("completed_at IS NOT NULL AND deleted_at IS NULL"),
         ),
         Index("ix_tasks_user_triage", "app_user_id", "triaged_at", "deleted_at"),
         Index("ix_tasks_series_occurrence_index", "series_id", "occurrence_index"),
@@ -309,6 +320,8 @@ class Task(Base):
     )
     is_highlighted: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
     scheduled_on: Mapped[date | None] = mapped_column(Date)
+    end_on: Mapped[date | None] = mapped_column(Date)
+    daily_reminder_time: Mapped[time | None] = mapped_column(Time)
     occurrence_on: Mapped[date | None] = mapped_column(Date)
     occurrence_index: Mapped[int | None] = mapped_column(SmallInteger)
     scheduled_time: Mapped[time | None] = mapped_column(Time)
