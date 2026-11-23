@@ -400,12 +400,11 @@ def _parse_deepseek_response(
     return json.loads(content)
 
 
-async def _call_deepseek(
-    config: AssistantSettings, prompt: str, usage: LLMUsage | None = None
-) -> object | None:
+async def _request_deepseek(config: AssistantSettings, prompt: str) -> dict[str, object]:
+    """发一次聊天补全请求；失败会抛异常，交给调用方决定降级方式。"""
     api_key = config.secret_value
     if not config.enabled or not api_key:
-        return None
+        raise RuntimeError("AI 助手未启用或缺少 API Key")
     url = f"{config.base_url.rstrip('/')}/chat/completions"
     body = {
         "model": config.model,
@@ -417,15 +416,25 @@ async def _call_deepseek(
         "temperature": 0.2,
         "max_tokens": 900,
     }
+    async with httpx.AsyncClient(timeout=config.timeout_seconds, trust_env=False) as client:
+        response = await client.post(
+            url,
+            json=body,
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError("AI 响应格式不正确")
+    return data
+
+
+async def _call_deepseek(
+    config: AssistantSettings, prompt: str, usage: LLMUsage | None = None
+) -> object | None:
     try:
-        async with httpx.AsyncClient(timeout=config.timeout_seconds, trust_env=False) as client:
-            response = await client.post(
-                url,
-                json=body,
-                headers={"Authorization": f"Bearer {api_key}"},
-            )
-            response.raise_for_status()
-            return _parse_deepseek_response(response.json(), usage, config.model)
+        data = await _request_deepseek(config, prompt)
+        return _parse_deepseek_response(data, usage, config.model)
     except Exception:
         return None
 

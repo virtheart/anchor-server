@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     assistant_daily_limit: int = 60
     assistant_pro_daily_limit: int = 200
 
+    # Top 3 的 AI 注解（理由 / 体检提示）总开关。关闭后不调用模型、不写注解，
+    # 行为与没有这层功能时完全一致；App 侧还有独立的本地展示开关。
+    top3_annotations_enabled: bool = True
+
     database_url: str
     redis_url: str
     meili_url: str

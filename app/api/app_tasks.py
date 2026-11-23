@@ -3,19 +3,21 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.app_dependencies import AppAuth, get_current_app_auth
+from app.core.config import settings
 from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
 from app.services import plan_limits, search_events
 from app.services import sharing as sharing_service
+from app.services import top3_annotations as top3_annotation_service
 from app.services.activity import record_activity
 from app.services.notifications import emit_notification, publish_notifications
 from app.services.reminders import compute_remind_at, quiet_window_from_profile
@@ -363,6 +365,14 @@ class Top3Update(BaseModel):
 class Top3Out(BaseModel):
     date: date
     items: list[TaskOut]
+
+
+class Top3AnnotationsOut(BaseModel):
+    date: date
+    status: str
+    reasons: dict[str, str] = Field(default_factory=dict)
+    flags: list[str] = Field(default_factory=list)
+    updated_at: datetime | None = None
 
 
 MAX_SPAN_DAYS = 90
@@ -1151,6 +1161,7 @@ async def list_tasks(
 @router.put("/top3", response_model=Top3Out)
 async def replace_top3(
     payload: Top3Update,
+    background: BackgroundTasks,
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> Top3Out:
@@ -1186,13 +1197,47 @@ async def replace_top3(
 
     await _replace_top3(db, user_id=user_id, day=payload.date, tasks=tasks)
     ordered_ids = [task.id for task in tasks]
+    # 组成变了就作废当天的注解：旧理由解释的是另一批任务，留着会误导用户。
+    if settings.top3_annotations_enabled:
+        await top3_annotation_service.invalidate_if_changed(
+            db, user_id, payload.date, set(ordered_ids)
+        )
     await db.commit()
+
+    # 注解只负责解释，放在响应之后异步预生成；失败不影响本次保存。
+    if settings.top3_annotations_enabled:
+        background.add_task(top3_annotation_service.prewarm_annotations, user_id, payload.date)
 
     items: list[TaskOut] = []
     for task_id in ordered_ids:
         reloaded = await _reload_task(db, user_id, task_id)
         items.append(await _task_out(db, reloaded, user_id=user_id))
     return Top3Out(date=payload.date, items=items)
+
+
+@router.get("/top3/annotations", response_model=Top3AnnotationsOut)
+async def get_top3_annotations(
+    background: BackgroundTasks,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    day: Annotated[date, Query(alias="date")],
+) -> Top3AnnotationsOut:
+    """返回某天的 Top 3 注解；缺失时触发一次后台预生成。"""
+    if not settings.top3_annotations_enabled:
+        return Top3AnnotationsOut(date=day, status="disabled")
+    row = await top3_annotation_service.get_annotations(db, auth.user.id, day)
+    if row is None:
+        background.add_task(
+            top3_annotation_service.prewarm_annotations, auth.user.id, day
+        )
+        return Top3AnnotationsOut(date=day, status="pending")
+    return Top3AnnotationsOut(
+        date=row.day,
+        status=row.status,
+        reasons=row.reasons or {},
+        flags=row.flags or [],
+        updated_at=row.updated_at,
+    )
 
 
 def _advance_for_top3(task: Task, day: date) -> bool:

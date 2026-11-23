@@ -24,6 +24,7 @@ from app.models.push import AppDeviceToken, PushCampaign
 from app.models.settings import AppSetting
 from app.models.sharing import ProjectInvitation, ProjectMember
 from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
+from app.models.top3_annotation import Top3Annotation
 
 __all__ = [
     "AdminAuditLog",
@@ -64,4 +65,5 @@ __all__ = [
     "TaskComment",
     "TaskSeries",
     "TaskSubtask",
+    "Top3Annotation",
 ]
