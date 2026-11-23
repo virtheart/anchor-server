@@ -66,6 +66,8 @@ class TaskOut(BaseModel):
     triaged: bool
     triaged_at: datetime | None
     today_group: str
+    top3_on: date | None = None
+    top3_position: int | None = None
     is_highlighted: bool
     series_id: UUID | None
     occurrence_on: date | None
@@ -114,6 +116,8 @@ class TaskOut(BaseModel):
             triaged=task.triaged_at is not None,
             triaged_at=task.triaged_at,
             today_group=task.today_group,
+            top3_on=task.top3_on,
+            top3_position=task.top3_position,
             is_highlighted=task.is_highlighted,
             series_id=task.series_id,
             occurrence_on=task.occurrence_on,
@@ -342,6 +346,23 @@ class TaskUpdate(_TaskPayload):
     subtasks: list[SubtaskInput] | None = None
     skipped: bool | None = None
     scope: EditScope = "this"
+
+
+class Top3Update(BaseModel):
+    date: date
+    task_ids: list[UUID] = Field(default_factory=list, max_length=3)
+
+    @field_validator("task_ids")
+    @classmethod
+    def unique_task_ids(cls, value: list[UUID]) -> list[UUID]:
+        if len(set(value)) != len(value):
+            raise ValueError("同一个任务不能重复加入 Top 3")
+        return value
+
+
+class Top3Out(BaseModel):
+    date: date
+    items: list[TaskOut]
 
 
 MAX_SPAN_DAYS = 90
@@ -1104,6 +1125,114 @@ async def list_tasks(
     return [await _task_out(db, task, user_id=auth.user.id) for task in result.scalars().all()]
 
 
+@router.put("/top3", response_model=Top3Out)
+async def replace_top3(
+    payload: Top3Update,
+    auth: Annotated[AppAuth, Depends(get_current_app_auth)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> Top3Out:
+    """原子替换某一天的 Top 3：设组、排序、清理旧成员。"""
+    user_id = auth.user.id
+    if len(payload.task_ids) > 3:
+        raise _bad_request("Top 3 最多只能选 3 个任务")
+
+    tasks: list[Task] = []
+    for task_id in payload.task_ids:
+        task = await _accessible_task(db, user_id, task_id)
+        if not await sharing_service.task_write_access(
+            db, user_id, task.app_user_id, task.project_id
+        ):
+            raise sharing_service.forbidden("当前角色只能查看项目任务")
+        if task.completed_at is not None:
+            raise _bad_request("已完成的任务不能加入 Top 3")
+        if task.skipped_at is not None:
+            raise _bad_request("已跳过的任务不能加入 Top 3")
+        tasks.append(task)
+
+    for task in tasks:
+        # 未来任务 / 无日期任务被提前推进到目标日；逾期任务保持原日期不动。
+        if _advance_for_top3(task, payload.date):
+            timezone, quiet_window = await _user_reminder_prefs(db, task.app_user_id)
+            task.remind_at = compute_remind_at(
+                task.scheduled_on,
+                task.daily_reminder_time or task.scheduled_time,
+                task.reminder,
+                timezone,
+                quiet_window,
+            )
+
+    await _replace_top3(db, user_id=user_id, day=payload.date, tasks=tasks)
+    ordered_ids = [task.id for task in tasks]
+    await db.commit()
+
+    items: list[TaskOut] = []
+    for task_id in ordered_ids:
+        reloaded = await _reload_task(db, user_id, task_id)
+        items.append(await _task_out(db, reloaded, user_id=user_id))
+    return Top3Out(date=payload.date, items=items)
+
+
+def _advance_for_top3(task: Task, day: date) -> bool:
+    """把无日期 / 未来的任务提前到目标日；日期已到的任务不动。"""
+    if task.scheduled_on is None:
+        task.scheduled_on = day
+        return True
+    if task.scheduled_on > day:
+        delta = day - task.scheduled_on
+        task.scheduled_on = day
+        if task.end_on is not None:
+            task.end_on = task.end_on + delta
+        return True
+    return False
+
+
+async def _replace_top3(
+    db: AsyncSession,
+    *,
+    user_id: UUID,
+    day: date,
+    tasks: list[Task],
+) -> None:
+    keep_ids = [task.id for task in tasks]
+    conditions = [
+        Task.top3_on == day,
+        Task.today_group == "top3",
+        or_(Task.app_user_id == user_id, Task.assignee_user_id == user_id),
+    ]
+    if keep_ids:
+        conditions.append(Task.id.not_in(keep_ids))
+    await db.execute(
+        update(Task)
+        .where(*conditions)
+        .values(today_group="later", top3_on=None, top3_position=None)
+    )
+    for index, task in enumerate(tasks, start=1):
+        task.today_group = "top3"
+        task.top3_on = day
+        task.top3_position = index
+
+
+async def _limit_legacy_top3(
+    db: AsyncSession,
+    *,
+    user_id: UUID,
+    day: date,
+    keep: Task,
+) -> None:
+    """旧的 today_group 写入路径也要守住每天 3 条的上限。"""
+    result = await db.execute(
+        select(Task)
+        .where(
+            Task.top3_on == day,
+            Task.today_group == "top3",
+            or_(Task.app_user_id == user_id, Task.assignee_user_id == user_id),
+        )
+        .order_by(Task.top3_position.asc().nulls_last(), Task.position)
+    )
+    others = [task for task in result.scalars().all() if task.id != keep.id]
+    await _replace_top3(db, user_id=user_id, day=day, tasks=[*others[:2], keep])
+
+
 @router.get("/tasks/{task_id}", response_model=TaskOut)
 async def get_task(
     task_id: UUID,
@@ -1200,6 +1329,7 @@ async def create_task(
         description=payload.description or "",
         priority=payload.priority,
         today_group=payload.today_group,
+        top3_on=payload.scheduled_on if payload.today_group == "top3" else None,
         is_highlighted=bool(payload.is_highlighted),
         scheduled_on=payload.scheduled_on,
         end_on=payload.end_on,
@@ -1234,6 +1364,10 @@ async def create_task(
     except IntegrityError as exc:
         await db.rollback()
         raise _bad_request("重复的任务请求") from exc
+    if task.today_group == "top3" and task.scheduled_on is not None:
+        await _limit_legacy_top3(
+            db, user_id=auth.user.id, day=task.scheduled_on, keep=task
+        )
     if task.is_highlighted:
         await _clear_other_highlights(db, auth.user.id, task.scheduled_on, keep_id=task.id)
     await record_activity(
@@ -1538,6 +1672,23 @@ async def update_task(
     ):
         await record_activity(
             db, task_id=task.id, actor=auth.user, kind="updated", summary="更新了任务"
+        )
+
+    legacy_top3_day: date | None = None
+    if "today_group" in data:
+        if task.today_group == "top3":
+            task.top3_on = task.scheduled_on
+            legacy_top3_day = task.top3_on
+        else:
+            task.top3_on = None
+            task.top3_position = None
+    elif "scheduled_on" in data and task.today_group == "top3":
+        task.top3_on = task.scheduled_on
+        legacy_top3_day = task.top3_on
+    if legacy_top3_day is not None:
+        await db.flush()
+        await _limit_legacy_top3(
+            db, user_id=auth.user.id, day=legacy_top3_day, keep=task
         )
 
     await db.commit()

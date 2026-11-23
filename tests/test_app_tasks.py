@@ -1114,3 +1114,123 @@ async def test_assigned_task_appears_in_default_list(
 
     tasks = await _list_tasks(client, user.headers)
     assert any(item["title"] == "指派给我的任务" for item in tasks)
+
+
+async def _put_top3(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    day: date,
+    task_ids: list[str],
+) -> httpx.Response:
+    return await client.put(
+        "/api/app/top3",
+        headers=headers,
+        json={"date": day.isoformat(), "task_ids": task_ids},
+    )
+
+
+async def test_top3_replaces_membership_and_orders(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    today = date.today()
+    first = await _create_task(
+        client, user.headers, today_group="later", scheduled_on=today.isoformat()
+    )
+    second = await _create_task(
+        client, user.headers, title="Second", today_group="later", scheduled_on=today.isoformat()
+    )
+    third = await _create_task(
+        client, user.headers, title="Third", today_group="later", scheduled_on=today.isoformat()
+    )
+    fourth = await _create_task(
+        client, user.headers, title="Fourth", today_group="later", scheduled_on=today.isoformat()
+    )
+
+    response = await _put_top3(
+        client, user.headers, today, [third["id"], first["id"], second["id"]]
+    )
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == [third["id"], first["id"], second["id"]]
+    assert [item["top3_position"] for item in items] == [1, 2, 3]
+    assert all(item["top3_on"] == today.isoformat() for item in items)
+
+    response = await _put_top3(
+        client, user.headers, today, [fourth["id"], third["id"], first["id"]]
+    )
+    assert response.status_code == 200, response.text
+    tasks = await _list_tasks(client, user.headers)
+    demoted = next(item for item in tasks if item["id"] == second["id"])
+    assert demoted["today_group"] == "later"
+    assert demoted["top3_on"] is None
+
+    response = await _put_top3(client, user.headers, today, [])
+    assert response.status_code == 200, response.text
+    tasks = await _list_tasks(client, user.headers)
+    assert all(item["top3_on"] is None for item in tasks)
+
+
+async def test_top3_rejects_more_than_three(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    today = date.today()
+    ids = []
+    for index in range(4):
+        task = await _create_task(
+            client,
+            user.headers,
+            title=f"Task {index}",
+            today_group="later",
+            scheduled_on=today.isoformat(),
+        )
+        ids.append(task["id"])
+
+    response = await _put_top3(client, user.headers, today, ids)
+    assert response.status_code == 422, response.text
+
+
+async def test_top3_keeps_overdue_schedule_and_advances_future_task(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    today = date.today()
+    overdue_day = today - timedelta(days=2)
+    overdue = await _create_task(
+        client,
+        user.headers,
+        title="Overdue",
+        today_group="later",
+        scheduled_on=overdue_day.isoformat(),
+        reminder="none",
+    )
+    future = await _create_task(
+        client,
+        user.headers,
+        title="Future",
+        today_group="later",
+        scheduled_on=(today + timedelta(days=2)).isoformat(),
+        reminder="none",
+    )
+
+    response = await _put_top3(client, user.headers, today, [overdue["id"], future["id"]])
+    assert response.status_code == 200, response.text
+    items = {item["id"]: item for item in response.json()["items"]}
+    assert items[overdue["id"]]["scheduled_on"] == overdue_day.isoformat()
+    assert items[overdue["id"]]["top3_on"] == today.isoformat()
+    assert items[future["id"]]["scheduled_on"] == today.isoformat()
+
+
+async def test_top3_rejects_completed_task(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    today = date.today()
+    task = await _create_task(
+        client, user.headers, today_group="later", scheduled_on=today.isoformat()
+    )
+    done = await client.patch(
+        f"/api/app/tasks/{task['id']}", headers=user.headers, json={"done": True}
+    )
+    assert done.status_code == 200, done.text
+
+    response = await _put_top3(client, user.headers, today, [task["id"]])
+    assert response.status_code == 422, response.text
+    assert "已完成" in response.json()["detail"]

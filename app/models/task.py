@@ -248,6 +248,10 @@ class Task(Base):
             "occurrence_index IS NULL OR occurrence_index BETWEEN 1 AND 9999",
             name="ck_tasks_occurrence_index",
         ),
+        CheckConstraint(
+            "top3_position IS NULL OR top3_position BETWEEN 1 AND 3",
+            name="ck_tasks_top3_position",
+        ),
         UniqueConstraint("app_user_id", "client_request_id", name="uq_tasks_user_client_request"),
         UniqueConstraint("series_id", "occurrence_index", name="uq_tasks_series_occurrence"),
         UniqueConstraint("series_id", "occurrence_on", name="uq_tasks_series_occurrence_on"),
@@ -273,6 +277,12 @@ class Task(Base):
             postgresql_where=text("completed_at IS NOT NULL AND deleted_at IS NULL"),
         ),
         Index("ix_tasks_user_triage", "app_user_id", "triaged_at", "deleted_at"),
+        Index(
+            "ix_tasks_user_top3",
+            "app_user_id",
+            "top3_on",
+            postgresql_where=text("top3_on IS NOT NULL AND deleted_at IS NULL"),
+        ),
         Index("ix_tasks_series_occurrence_index", "series_id", "occurrence_index"),
         Index("ix_tasks_section", "section_id"),
         Index(
@@ -318,6 +328,8 @@ class Task(Base):
     today_group: Mapped[str] = mapped_column(
         String(8), nullable=False, server_default=text("'later'")
     )
+    top3_on: Mapped[date | None] = mapped_column(Date)
+    top3_position: Mapped[int | None] = mapped_column(SmallInteger)
     is_highlighted: Mapped[bool] = mapped_column(nullable=False, server_default=text("false"))
     scheduled_on: Mapped[date | None] = mapped_column(Date)
     end_on: Mapped[date | None] = mapped_column(Date)
