@@ -19,7 +19,8 @@ from app.core.db import SessionLocal
 from app.models.app_user import AppUser, AppUserProfile
 from app.models.habit import Habit, HabitCheckIn
 from app.models.notification import Notification
-from app.models.task import Task
+from app.models.task import Task, TaskSeries
+from app.services import task_recurrence as recurrence
 from app.services.notification_hub import notification_hub
 from app.services.notifications import publish_notifications
 
@@ -140,6 +141,9 @@ async def recompute_user_reminders(
         )
     )
     for task in tasks:
+        if task.series_id is not None:
+            task.remind_at = None
+            continue
         task.remind_at = compute_remind_at(
             task.scheduled_on,
             task.daily_reminder_time or task.scheduled_time,
@@ -164,6 +168,7 @@ async def process_due_reminders(*, now: datetime | None = None) -> int:
                     Task.remind_at.is_not(None),
                     Task.remind_at <= moment,
                     Task.remind_at >= cutoff,
+                    Task.series_id.is_(None),
                     Task.completed_at.is_(None),
                     Task.skipped_at.is_(None),
                     Task.deleted_at.is_(None),
@@ -186,6 +191,76 @@ async def process_due_reminders(*, now: datetime | None = None) -> int:
             }
             for task in due_tasks
         ]
+
+        # 重复任务：主记录没有物理 remind_at，每天按创建者时区计算虚拟 occurrence。
+        recurring_rows = (
+            await db.execute(
+                select(
+                    Task,
+                    AppUserProfile.timezone,
+                    AppUserProfile.quiet_hours_enabled,
+                    AppUserProfile.quiet_hours_start,
+                    AppUserProfile.quiet_hours_end,
+                )
+                .join(TaskSeries, TaskSeries.id == Task.series_id)
+                .join(AppUser, AppUser.id == Task.app_user_id)
+                .outerjoin(AppUserProfile, AppUserProfile.app_user_id == Task.app_user_id)
+                .where(
+                    Task.series_id.is_not(None),
+                    TaskSeries.deleted_at.is_(None),
+                    Task.reminder != "none",
+                    Task.deleted_at.is_(None),
+                    AppUser.status == "active",
+                    func.coalesce(AppUserProfile.task_reminders_enabled, True).is_(True),
+                )
+                .limit(1000)
+            )
+        ).all()
+        recurring_states = await recurrence.load_recurrence_states(
+            db,
+            [task.id for task, *_ in recurring_rows],
+            end=moment.astimezone(UTC).date() + timedelta(days=2),
+        )
+        for task, timezone_name, quiet_enabled, quiet_start, quiet_end in recurring_rows:
+            rule = recurrence.rule_for_task(task)
+            if rule is None:
+                continue
+            try:
+                zone = ZoneInfo(timezone_name or FALLBACK_TIMEZONE)
+            except (ZoneInfoNotFoundError, ValueError):
+                zone = ZoneInfo(FALLBACK_TIMEZONE)
+            window = (
+                (quiet_start, quiet_end) if quiet_enabled and quiet_start != quiet_end else None
+            )
+            states = recurring_states.get(task.id, {})
+            # 免打扰可能把昨天的提醒顺延到今天，因此检查窗口覆盖的每个自然日。
+            day = cutoff.astimezone(zone).date()
+            last_day = moment.astimezone(zone).date()
+            while day <= last_day:
+                if (
+                    recurrence.is_occurrence(rule, day)
+                    and recurrence.state_status(states, day) is None
+                ):
+                    remind_at = compute_remind_at(
+                        day,
+                        task.scheduled_time,
+                        task.reminder,
+                        timezone_name or FALLBACK_TIMEZONE,
+                        window,
+                    )
+                    if remind_at is not None and cutoff <= remind_at <= moment:
+                        values.append(
+                            {
+                                "app_user_id": task.app_user_id,
+                                "task_id": task.id,
+                                "kind": "task_reminder",
+                                "title": "任务提醒",
+                                "body": task.title,
+                                "scheduled_for": remind_at,
+                                "dedupe_key": f"task_reminder:{task.id}:{day.isoformat()}",
+                            }
+                        )
+                day += timedelta(days=1)
 
         # 区间任务：开始日用 Task.remind_at，后续每天在这里按用户时区算一次。
         span_rows = (
@@ -448,27 +523,51 @@ async def process_due_briefs(*, now: datetime | None = None) -> int:
         if not due:
             return 0
 
-        rows = (
-            await db.execute(
-                select(
-                    Task.app_user_id,
-                    Task.scheduled_on,
-                    func.count(Task.id),
-                    func.count(Task.id).filter(Task.completed_at.is_not(None)),
-                )
-                .where(
+        tasks = (
+            await db.scalars(
+                select(Task).where(
                     Task.app_user_id.in_({item[0].app_user_id for item in due}),
-                    Task.scheduled_on.in_({item[2] for item in due}),
+                    Task.scheduled_on <= max(item[2] for item in due),
                     Task.deleted_at.is_(None),
-                    Task.skipped_at.is_(None),
                 )
-                .group_by(Task.app_user_id, Task.scheduled_on)
             )
         ).all()
-        stats = {
-            (user_id, scheduled_on): (int(total), int(done))
-            for user_id, scheduled_on, total, done in rows
-        }
+        states = await recurrence.load_recurrence_states(
+            db,
+            [task.id for task in tasks],
+            start=min(item[2] for item in due),
+            end=max(item[2] for item in due),
+        )
+        stats: dict[tuple[UUID, date], tuple[int, int]] = {}
+        for task in tasks:
+            rule = recurrence.rule_for_task(task)
+            if rule is None and task.end_on is None and task.scheduled_on is None:
+                continue
+            for profile, _, local_date, _ in due:
+                if task.app_user_id != profile.app_user_id:
+                    continue
+                if rule is not None:
+                    planned = recurrence.is_occurrence(rule, local_date)
+                else:
+                    planned = task.scheduled_on is not None and (
+                        local_date >= task.scheduled_on
+                        and (task.end_on is None or local_date <= task.end_on)
+                    )
+                if not planned:
+                    continue
+                status = (
+                    recurrence.state_status(states.get(task.id, {}), local_date)
+                    if rule is not None
+                    else None
+                )
+                if status == "skipped" or (rule is None and task.skipped_at is not None):
+                    continue
+                total, done = stats.get((task.app_user_id, local_date), (0, 0))
+                completed = status == "done" if rule is not None else task.completed_at is not None
+                stats[(task.app_user_id, local_date)] = (
+                    total + 1,
+                    done + int(completed),
+                )
 
         values = []
         for profile, kind, local_date, scheduled_local in due:

@@ -105,9 +105,7 @@ async def _create_task(
     return response.json()
 
 
-async def _search(
-    client: httpx.AsyncClient, headers: dict[str, str], **params: object
-) -> dict:
+async def _search(client: httpx.AsyncClient, headers: dict[str, str], **params: object) -> dict:
     response = await client.get("/api/app/search", headers=headers, params=params)
     assert response.status_code == 200, response.text
     return response.json()
@@ -149,9 +147,7 @@ async def test_search_returns_tasks_and_projects(
 async def test_search_filters_priority_due_and_assignment(
     client: httpx.AsyncClient, user: SearchTestUser
 ) -> None:
-    urgent = await _create_task(
-        client, user.headers, "Ship release notes", priority=1
-    )
+    urgent = await _create_task(client, user.headers, "Ship release notes", priority=1)
     await _create_task(client, user.headers, "Water the plants", priority=4)
 
     filtered = await _search(client, user.headers, q="", due="today", priority=1)
@@ -167,6 +163,33 @@ async def test_search_filters_priority_due_and_assignment(
         due="overdue",
     )
     assert overdue["tasks"] == []
+
+
+async def test_search_does_not_treat_recurring_series_as_ordinary_overdue(
+    client: httpx.AsyncClient, user: SearchTestUser
+) -> None:
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    ordinary = await _create_task(
+        client,
+        user.headers,
+        "Ordinary overdue marker",
+        scheduled_on=yesterday,
+    )
+    recurring = await _create_task(
+        client,
+        user.headers,
+        "Recurring overdue marker",
+        scheduled_on=yesterday,
+        repeat_kind="daily",
+    )
+    await search_service.sync_task(UUID(ordinary["id"]))
+    await search_service.sync_task(UUID(recurring["id"]))
+    try:
+        overdue = await _search(client, user.headers, q="overdue marker", due="overdue")
+        assert [item["id"] for item in overdue["tasks"]] == [ordinary["id"]]
+    finally:
+        await search_service.delete_task(UUID(ordinary["id"]))
+        await search_service.delete_task(UUID(recurring["id"]))
 
 
 async def test_search_hides_other_users_tasks(
@@ -203,9 +226,7 @@ async def test_search_skips_deleted_and_requires_auth(
     client: httpx.AsyncClient, user: SearchTestUser
 ) -> None:
     task = await _create_task(client, user.headers, "Temp errand")
-    response = await client.delete(
-        f"/api/app/tasks/{task['id']}", headers=user.headers
-    )
+    response = await client.delete(f"/api/app/tasks/{task['id']}", headers=user.headers)
     assert response.status_code == 204
 
     body = await _search(client, user.headers, q="errand")
@@ -215,9 +236,36 @@ async def test_search_skips_deleted_and_requires_auth(
     assert unauthenticated.status_code == 401
 
 
-async def test_meilisearch_index_roundtrip(
-    client: httpx.AsyncClient, user: SearchTestUser
+async def test_today_search_includes_recurring_occurrence_and_done_state(
+    client: httpx.AsyncClient,
+    user: SearchTestUser,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setattr(search_service.settings, "search_enabled", False)
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    recurring = await _create_task(
+        client,
+        user.headers,
+        title="每日站会",
+        scheduled_on=(today - timedelta(days=1)).isoformat(),
+        repeat_kind="daily",
+    )
+    response = await client.patch(
+        f"/api/app/tasks/{recurring['id']}",
+        headers=user.headers,
+        json={"done": True, "on": today.isoformat()},
+    )
+    assert response.status_code == 200, response.text
+
+    body = await _search(client, user.headers, q="站会", due="today")
+    assert [item["id"] for item in body["tasks"]] == [recurring["id"]]
+    assert body["tasks"][0]["done"] is True
+    assert body["tasks"][0]["scheduled_on"] == today.isoformat()
+
+
+async def test_meilisearch_index_roundtrip(client: httpx.AsyncClient, user: SearchTestUser) -> None:
     await search_service.ensure_indexes()
     project = await _create_project(client, user.headers, name="Index Roundtrip")
     task = await _create_task(

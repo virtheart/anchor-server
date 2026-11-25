@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -18,6 +18,11 @@ PUSH_FIELD_KEYS: dict[str, str] = {
     "app_id": f"{PUSH_KEY_PREFIX}app_id",
     "app_key": f"{PUSH_KEY_PREFIX}app_key",
     "xiaomi_channel_id": f"{PUSH_KEY_PREFIX}xiaomi_channel_id",
+    "xiaomi_collaboration_channel_id": f"{PUSH_KEY_PREFIX}xiaomi_collaboration_channel_id",
+    "oppo_channel_id": f"{PUSH_KEY_PREFIX}oppo_channel_id",
+    "oppo_category": f"{PUSH_KEY_PREFIX}oppo_category",
+    "oppo_notify_level": f"{PUSH_KEY_PREFIX}oppo_notify_level",
+    "vivo_category": f"{PUSH_KEY_PREFIX}vivo_category",
 }
 PUSH_SECRET_KEYS = {
     "app_secret": f"{PUSH_KEY_PREFIX}app_secret",
@@ -34,19 +39,35 @@ class GetuiSettings(BaseModel):
     app_secret: str | None = Field(default=None, max_length=512)
     master_secret: str | None = Field(default=None, max_length=512)
     xiaomi_channel_id: str | None = Field(default=None, max_length=120)
+    xiaomi_collaboration_channel_id: str | None = Field(default=None, max_length=120)
+    oppo_channel_id: str | None = Field(default=None, max_length=160)
+    oppo_category: str | None = Field(default=None, max_length=120)
+    oppo_notify_level: Literal[1, 2, 16] = 1
+    vivo_category: str | None = Field(default=None, max_length=120)
 
     @field_validator("app_id", "app_key")
     @classmethod
     def strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("xiaomi_channel_id")
+    @field_validator(
+        "xiaomi_channel_id",
+        "xiaomi_collaboration_channel_id",
+        "oppo_channel_id",
+        "oppo_category",
+        "vivo_category",
+    )
     @classmethod
     def strip_optional(cls, value: str | None) -> str | None:
         if value is None:
             return None
         value = value.strip()
         return value or None
+
+    @field_validator("oppo_category", "vivo_category")
+    @classmethod
+    def uppercase_category(cls, value: str | None) -> str | None:
+        return value.upper() if value else None
 
     @property
     def configured(self) -> bool:
@@ -68,6 +89,11 @@ class GetuiSettingsUpdate(BaseModel):
     app_secret: str | None = Field(default=None, max_length=512)
     master_secret: str | None = Field(default=None, max_length=512)
     xiaomi_channel_id: str | None = Field(default=None, max_length=120)
+    xiaomi_collaboration_channel_id: str | None = Field(default=None, max_length=120)
+    oppo_channel_id: str | None = Field(default=None, max_length=160)
+    oppo_category: str | None = Field(default=None, max_length=120)
+    oppo_notify_level: Literal[1, 2, 16] = 1
+    vivo_category: str | None = Field(default=None, max_length=120)
     clear_app_secret: bool = False
     clear_master_secret: bool = False
 
@@ -76,13 +102,24 @@ class GetuiSettingsUpdate(BaseModel):
     def strip_text(cls, value: str) -> str:
         return value.strip()
 
-    @field_validator("xiaomi_channel_id")
+    @field_validator(
+        "xiaomi_channel_id",
+        "xiaomi_collaboration_channel_id",
+        "oppo_channel_id",
+        "oppo_category",
+        "vivo_category",
+    )
     @classmethod
     def strip_optional(cls, value: str | None) -> str | None:
         if value is None:
             return None
         value = value.strip()
         return value or None
+
+    @field_validator("oppo_category", "vivo_category")
+    @classmethod
+    def uppercase_category(cls, value: str | None) -> str | None:
+        return value.upper() if value else None
 
 
 class GetuiSettingsView(BaseModel):
@@ -92,6 +129,11 @@ class GetuiSettingsView(BaseModel):
     app_secret_set: bool
     master_secret_set: bool
     xiaomi_channel_id: str | None
+    xiaomi_collaboration_channel_id: str | None
+    oppo_channel_id: str | None
+    oppo_category: str | None
+    oppo_notify_level: Literal[1, 2, 16]
+    vivo_category: str | None
     configured: bool
     updated_at: datetime | None
 
@@ -123,6 +165,11 @@ def _to_view(settings: GetuiSettings, updated_at: datetime | None) -> GetuiSetti
         app_secret_set=bool(settings.app_secret),
         master_secret_set=bool(settings.master_secret),
         xiaomi_channel_id=settings.xiaomi_channel_id,
+        xiaomi_collaboration_channel_id=settings.xiaomi_collaboration_channel_id,
+        oppo_channel_id=settings.oppo_channel_id,
+        oppo_category=settings.oppo_category,
+        oppo_notify_level=settings.oppo_notify_level,
+        vivo_category=settings.vivo_category,
         configured=settings.configured,
         updated_at=updated_at,
     )

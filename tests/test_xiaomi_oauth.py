@@ -12,6 +12,7 @@ from app.main import app
 from app.models.app_user import AppUser, AppUserIdentity
 from app.services import xiaomi_oauth
 from app.services.oauth_settings import XiaomiOAuthSettings
+from app.services.otp import OtpTargetError
 from app.services.xiaomi_oauth import (
     XiaomiIdentity,
     XiaomiOAuthRejected,
@@ -203,21 +204,51 @@ async def test_fetch_one_click_identity_rejects_bad_json(fake_client: type[FakeA
         (make_identity(pure_phone="19288304637", phone_country_code="+86"), "19288304637"),
         (
             make_identity(
-                pure_phone="91234567",
-                phone="+852 9123 4567",
-                phone_country_code="+852",
+                pure_phone=None,
+                phone="+86 192 8830 4637",
+                phone_country_code="+86",
             ),
-            "+85291234567",
+            "19288304637",
         ),
         (
             make_identity(pure_phone=None, phone="192 8830 4637", phone_country_code=""),
-            "+19288304637",
+            "19288304637",
+        ),
+        (
+            make_identity(
+                pure_phone=None,
+                phone="0086-192-8830-4637",
+                phone_country_code="0086",
+            ),
+            "19288304637",
         ),
         (make_identity(pure_phone=None, phone=None, phone_country_code=""), None),
     ],
 )
 def test_normalize_phone(identity: XiaomiIdentity, expected: str | None):
     assert normalize_phone(identity) == expected
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        make_identity(
+            pure_phone="91234567",
+            phone="+852 9123 4567",
+            phone_country_code="+852",
+        ),
+        make_identity(
+            pure_phone="19288304637",
+            phone="+852 9123 4567",
+            phone_country_code="+852",
+        ),
+        make_identity(pure_phone="12888304637", phone_country_code="+86"),
+        make_identity(pure_phone="192883046371", phone_country_code="+86"),
+    ],
+)
+def test_normalize_phone_rejects_non_mainland_or_invalid_numbers(identity: XiaomiIdentity):
+    with pytest.raises(OtpTargetError):
+        normalize_phone(identity)
 
 
 class StubResult:
@@ -286,9 +317,18 @@ async def test_resolve_user_reuses_account_by_phone():
 
 async def test_resolve_user_creates_account_on_first_login():
     db = StubSession([StubResult(None), StubResult(None)])
+    claims = {
+        "openId": "open-1",
+        "unionId": "union-1",
+        "purePhone": "19288304637",
+        "phoneCountryCode": "+86",
+    }
 
     resolved, is_new = await app_oauth._resolve_user(
-        db, make_identity(), "19288304637", registration_ip="203.0.113.5"
+        db,
+        make_identity(claims=claims),
+        "19288304637",
+        registration_ip="203.0.113.5",
     )
 
     assert is_new is True
@@ -298,6 +338,9 @@ async def test_resolve_user_creates_account_on_first_login():
     assert isinstance(db.added[0], AppUser)
     [identity_row] = db.added[1:]
     assert identity_row.app_user_id == resolved.id
+    assert identity_row.open_id == "open-1"
+    assert identity_row.union_id == "union-1"
+    assert identity_row.raw_profile == claims
 
 
 class FakeIssuedSession:
@@ -449,6 +492,65 @@ async def test_one_click_requires_phone(
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST
     assert "手机号" in response.json()["detail"]
+
+
+async def test_one_click_normalizes_phone_before_user_lookup(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    async def configured(session: Any) -> XiaomiOAuthSettings:
+        return CONFIGURED
+
+    async def fetch(config: XiaomiOAuthSettings, *, code: str) -> XiaomiIdentity:
+        return make_identity(
+            pure_phone=None,
+            phone="+86 192 8830 4637",
+            phone_country_code="+86",
+        )
+
+    async def resolve(
+        db: Any,
+        identity: XiaomiIdentity,
+        phone: str,
+        *,
+        registration_ip: str | None = None,
+    ) -> tuple[AppUser, bool]:
+        assert phone == "19288304637"
+        return make_user(), False
+
+    monkeypatch.setattr(app_oauth, "get_xiaomi_settings", configured)
+    monkeypatch.setattr(app_oauth, "fetch_one_click_identity", fetch)
+    monkeypatch.setattr(app_oauth, "_resolve_user", resolve)
+
+    response = await api_client.post(
+        "/api/auth/oauth/xiaomi/one-click", json={"code": "code-123456"}
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["user"]["phone"] == "19288304637"
+
+
+async def test_one_click_rejects_invalid_phone(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    async def configured(session: Any) -> XiaomiOAuthSettings:
+        return CONFIGURED
+
+    async def fetch(config: XiaomiOAuthSettings, *, code: str) -> XiaomiIdentity:
+        return make_identity(
+            pure_phone=None,
+            phone="+852 9123 4567",
+            phone_country_code="+852",
+        )
+
+    monkeypatch.setattr(app_oauth, "get_xiaomi_settings", configured)
+    monkeypatch.setattr(app_oauth, "fetch_one_click_identity", fetch)
+
+    response = await api_client.post(
+        "/api/auth/oauth/xiaomi/one-click", json={"code": "code-123456"}
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.json()["detail"] == "仅支持中国大陆手机号"
 
 
 async def test_one_click_rejects_disabled_user(

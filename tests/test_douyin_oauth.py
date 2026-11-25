@@ -40,7 +40,9 @@ class FakeResponse:
 
 class FakeAsyncClient:
     last_request: dict[str, Any] = {}
+    requests: list[dict[str, Any]] = []
     response: FakeResponse | None = None
+    responses: list[FakeResponse | Exception] = []
     error: Exception | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -52,10 +54,28 @@ class FakeAsyncClient:
     async def __aexit__(self, *args: Any) -> None:
         return None
 
-    async def post(self, url: str, data: Any = None, headers: Any = None) -> FakeResponse:
-        type(self).last_request = {"url": url, "data": data, "headers": headers}
+    async def post(
+        self,
+        url: str,
+        data: Any = None,
+        headers: Any = None,
+        content: bytes | None = None,
+    ) -> FakeResponse:
+        request = {
+            "url": url,
+            "data": data,
+            "headers": headers,
+            "content": content,
+        }
+        type(self).last_request = request
+        type(self).requests.append(request)
         if type(self).error is not None:
             raise type(self).error
+        if type(self).responses:
+            response = type(self).responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
         assert type(self).response is not None
         return type(self).response
 
@@ -63,7 +83,9 @@ class FakeAsyncClient:
 @pytest.fixture
 def fake_client(monkeypatch: pytest.MonkeyPatch) -> type[FakeAsyncClient]:
     FakeAsyncClient.last_request = {}
+    FakeAsyncClient.requests = []
     FakeAsyncClient.response = None
+    FakeAsyncClient.responses = []
     FakeAsyncClient.error = None
     monkeypatch.setattr(douyin_oauth.httpx, "AsyncClient", FakeAsyncClient)
     return FakeAsyncClient
@@ -83,21 +105,46 @@ def token_body(**overrides: Any) -> dict[str, Any]:
     return {"data": node, "message": "success"}
 
 
+def userinfo_body(**overrides: Any) -> dict[str, Any]:
+    node: dict[str, Any] = {
+        "open_id": "open-1",
+        "union_id": "union-1",
+        "nickname": "抖音用户",
+        "avatar": "https://example.com/avatar.jpeg",
+        "error_code": "0",
+    }
+    node.update(overrides)
+    return {"data": node}
+
+
 async def test_fetch_identity_exchanges_code(fake_client: type[FakeAsyncClient]):
-    fake_client.response = FakeResponse(200, token_body())
+    fake_client.responses = [
+        FakeResponse(200, token_body()),
+        FakeResponse(200, userinfo_body()),
+    ]
 
     identity = await fetch_identity(CONFIGURED, code="auth-code-123456")
 
-    assert fake_client.last_request["url"] == douyin_oauth.DOUYIN_TOKEN_URL
-    data = fake_client.last_request["data"]
+    assert len(fake_client.requests) == 2
+    assert fake_client.requests[0]["url"] == douyin_oauth.DOUYIN_TOKEN_URL
+    data = fake_client.requests[0]["data"]
     assert data["client_key"] == CONFIGURED.client_key
     assert data["client_secret"] == CONFIGURED.client_secret
     assert data["grant_type"] == "authorization_code"
     assert data["code"] == "auth-code-123456"
+    assert fake_client.requests[1]["url"] == douyin_oauth.DOUYIN_USERINFO_URL
+    assert fake_client.requests[1]["headers"] == {
+        "Content-Type": "application/json",
+        "access-token": "act.token",
+    }
+    assert fake_client.requests[1]["content"] == b""
     assert identity.provider_user_id == "open-1"
     assert identity.open_id == "open-1"
+    assert identity.claims["profile"]["nickname"] == "抖音用户"
+    assert identity.claims["profile"]["union_id"] == "union-1"
     assert "access_token" not in identity.claims
     assert "refresh_token" not in identity.claims
+    assert "access_token" not in str(identity.claims)
 
 
 async def test_fetch_identity_maps_expired_code(fake_client: type[FakeAsyncClient]):
@@ -117,6 +164,60 @@ async def test_fetch_identity_uses_description_for_unknown_error(
     )
 
     with pytest.raises(DouyinOAuthRejected, match="系统繁忙"):
+        await fetch_identity(CONFIGURED, code="auth-code-123456")
+
+
+async def test_fetch_identity_accepts_string_error_codes(
+    fake_client: type[FakeAsyncClient],
+):
+    fake_client.responses = [
+        FakeResponse(200, token_body(access_token="", error_code="10007", description="")),
+    ]
+
+    with pytest.raises(DouyinOAuthRejected, match="已过期"):
+        await fetch_identity(CONFIGURED, code="auth-code-123456")
+
+
+async def test_fetch_identity_requires_access_token(fake_client: type[FakeAsyncClient]):
+    fake_client.response = FakeResponse(200, token_body(access_token=""))
+
+    with pytest.raises(DouyinOAuthUnavailable, match="访问凭证"):
+        await fetch_identity(CONFIGURED, code="auth-code-123456")
+
+
+async def test_fetch_identity_maps_userinfo_rejection(
+    fake_client: type[FakeAsyncClient],
+):
+    fake_client.responses = [
+        FakeResponse(200, token_body()),
+        FakeResponse(200, userinfo_body(error_code="28001018")),
+    ]
+
+    with pytest.raises(DouyinOAuthRejected, match="用户信息能力"):
+        await fetch_identity(CONFIGURED, code="auth-code-123456")
+
+
+async def test_fetch_identity_rejects_mismatched_userinfo(
+    fake_client: type[FakeAsyncClient],
+):
+    fake_client.responses = [
+        FakeResponse(200, token_body()),
+        FakeResponse(200, userinfo_body(open_id="another-user")),
+    ]
+
+    with pytest.raises(DouyinOAuthRejected, match="不匹配"):
+        await fetch_identity(CONFIGURED, code="auth-code-123456")
+
+
+async def test_fetch_identity_handles_userinfo_transport_error(
+    fake_client: type[FakeAsyncClient],
+):
+    fake_client.responses = [
+        FakeResponse(200, token_body()),
+        httpx.ConnectError("boom"),
+    ]
+
+    with pytest.raises(DouyinOAuthUnavailable, match="无法连接"):
         await fetch_identity(CONFIGURED, code="auth-code-123456")
 
 
@@ -283,9 +384,7 @@ async def test_douyin_login_issues_tokens_for_known_identity(
     api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
     user = make_user()
-    stored = AppUserIdentity(
-        app_user_id=user.id, provider="douyin", provider_user_id="open-1"
-    )
+    stored = AppUserIdentity(app_user_id=user.id, provider="douyin", provider_user_id="open-1")
     configure_douyin(monkeypatch)
     stub_identity(monkeypatch)
     use_db(StubDb([StubResult((stored, user))]))
@@ -301,6 +400,46 @@ async def test_douyin_login_issues_tokens_for_known_identity(
     assert body["tokens"]["access_token"] == "access-token"
     assert body["tokens"]["is_new_user"] is False
     assert stored.last_login_at is not None
+
+
+async def test_douyin_login_refreshes_public_profile(
+    api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    user = make_user()
+    stored = AppUserIdentity(
+        app_user_id=user.id,
+        provider="douyin",
+        provider_user_id="open-1",
+        nickname="旧昵称",
+        avatar_url="https://example.com/old.jpeg",
+    )
+
+    async def fetch(config: DouyinOAuthSettings, *, code: str) -> DouyinIdentity:
+        return DouyinIdentity(
+            provider_user_id="open-1",
+            open_id="open-1",
+            user_id=None,
+            claims={
+                "open_id": "open-1",
+                "profile": {
+                    "nickname": "新昵称",
+                    "avatar": "https://example.com/new.jpeg",
+                },
+            },
+        )
+
+    configure_douyin(monkeypatch)
+    monkeypatch.setattr(app_oauth, "fetch_douyin_identity", fetch)
+    use_db(StubDb([StubResult((stored, user))]))
+
+    response = await api_client.post(
+        "/api/auth/oauth/douyin/login", json={"auth_code": "auth-code-123456"}
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert stored.nickname == "新昵称"
+    assert stored.avatar_url == "https://example.com/new.jpeg"
+    assert user.display_name == "Anchor 用户"
 
 
 async def test_douyin_login_requires_account_when_identity_unbound(
@@ -347,9 +486,7 @@ async def test_douyin_register_creates_user_and_identity(
     db = StubDb([StubResult(None)])
     use_db(db)
 
-    response = await api_client.post(
-        "/api/auth/oauth/douyin/register", json={"ticket": TICKET}
-    )
+    response = await api_client.post("/api/auth/oauth/douyin/register", json={"ticket": TICKET})
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["is_new_user"] is True
@@ -374,9 +511,7 @@ async def test_douyin_ticket_is_rejected_for_alipay(
 
     monkeypatch.setattr(app_oauth, "read_ticket", read)
 
-    response = await api_client.post(
-        "/api/auth/oauth/douyin/register", json={"ticket": TICKET}
-    )
+    response = await api_client.post("/api/auth/oauth/douyin/register", json={"ticket": TICKET})
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST
     assert "不匹配" in response.json()["detail"]

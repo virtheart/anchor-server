@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.app_user import AppUserProfile
 from app.models.task import Task
 from app.services import free_limits_settings, membership
+from app.services import task_recurrence as recurrence
 
 FREE_HISTORY_DAYS = 7
 
@@ -79,6 +80,7 @@ async def _daily_reminder_counts(
             Task.deleted_at.is_(None),
             Task.completed_at.is_(None),
             Task.skipped_at.is_(None),
+            Task.series_id.is_(None),
             Task.remind_at.is_not(None),
             Task.remind_at >= moment,
         )
@@ -109,6 +111,31 @@ async def _daily_reminder_counts(
             if (task.id, day) in counted:
                 continue
             if task.scheduled_on < day <= task.end_on:
+                counts[day] += 1
+    recurring_tasks = await db.scalars(
+        select(Task).where(
+            Task.app_user_id == user_id,
+            Task.series_id.is_not(None),
+            Task.deleted_at.is_(None),
+            Task.reminder != "none",
+        )
+    )
+    recurring_tasks = recurring_tasks.all()
+    recurring_states = await recurrence.load_recurrence_states(
+        db,
+        [task.id for task in recurring_tasks],
+        start=min(days),
+        end=max(days),
+    )
+    for task in recurring_tasks:
+        if task.id == exclude_task_id:
+            continue
+        rule = recurrence.rule_for_task(task)
+        if rule is None:
+            continue
+        states = recurring_states.get(task.id, {})
+        for day in days:
+            if recurrence.is_occurrence(rule, day) and recurrence.state_status(states, day) is None:
                 counts[day] += 1
     return counts
 

@@ -6,6 +6,7 @@ import httpx
 from app.services.douyin_settings import DouyinOAuthSettings
 
 DOUYIN_TOKEN_URL = "https://open.douyin.com/oauth/access_token/"
+DOUYIN_USERINFO_URL = "https://open.douyin.com/oauth/userinfo/"
 
 _ERROR_MESSAGES = {
     10002: "抖音登录参数有误，请重新登录",
@@ -13,6 +14,10 @@ _ERROR_MESSAGES = {
     10008: "抖音授权已失效，请重新登录",
     10013: "抖音应用密钥配置有误",
     10014: "抖音 Client Key 不匹配",
+    28001003: "抖音授权已失效，请重新登录",
+    28001008: "抖音授权已过期，请重新登录",
+    28001014: "抖音应用尚未获得用户信息能力",
+    28001018: "抖音应用尚未获得用户信息能力",
 }
 
 
@@ -44,48 +49,76 @@ async def fetch_identity(config: DouyinOAuthSettings, *, code: str) -> DouyinIde
         "grant_type": "authorization_code",
     }
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(10.0), trust_env=False
-        ) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0), trust_env=False) as client:
             response = await client.post(
                 DOUYIN_TOKEN_URL,
                 data=data,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
+            node = _response_data(response, "授权信息")
+            error_code = _error_code(node)
+            if error_code != 0:
+                raise DouyinOAuthRejected(_error_message(node, error_code))
+
+            open_id = _first_text(node, "open_id")
+            if not open_id:
+                raise DouyinOAuthUnavailable("抖音服务未返回用户标识")
+            access_token = _first_text(node, "access_token")
+            if not access_token:
+                raise DouyinOAuthUnavailable("抖音服务未返回访问凭证")
+
+            response = await client.post(
+                DOUYIN_USERINFO_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "access-token": access_token,
+                },
+                content=b"",
+            )
+            profile = _response_data(response, "用户信息")
+            error_code = _error_code(profile)
+            if error_code != 0:
+                raise DouyinOAuthRejected(_error_message(profile, error_code))
+            profile_open_id = _first_text(profile, "open_id")
+            if not profile_open_id:
+                raise DouyinOAuthUnavailable("抖音服务未返回用户信息标识")
+            if profile_open_id != open_id:
+                raise DouyinOAuthRejected("抖音账号信息不匹配，请重新登录")
     except httpx.HTTPError as exc:
         raise DouyinOAuthUnavailable("无法连接抖音服务，请稍后再试") from exc
-
-    if response.status_code != 200:
-        raise DouyinOAuthUnavailable(f"抖音服务返回异常状态 {response.status_code}")
-
-    try:
-        body = response.json()
-    except ValueError as exc:
-        raise DouyinOAuthUnavailable("抖音服务返回格式异常") from exc
-    if not isinstance(body, dict):
-        raise DouyinOAuthUnavailable("抖音服务返回格式异常")
-
-    node = body.get("data")
-    if not isinstance(node, dict):
-        raise DouyinOAuthUnavailable("抖音服务未返回授权信息")
-
-    error_code = node.get("error_code")
-    if isinstance(error_code, int) and error_code != 0:
-        raise DouyinOAuthRejected(_error_message(node, error_code))
-
-    open_id = _first_text(node, "open_id")
-    if not open_id:
-        raise DouyinOAuthUnavailable("抖音服务未返回用户标识")
 
     claims = dict(node)
     claims.pop("access_token", None)
     claims.pop("refresh_token", None)
+    claims["profile"] = dict(profile)
     return DouyinIdentity(
         provider_user_id=open_id,
         open_id=open_id,
         user_id=None,
         claims=claims,
     )
+
+
+def _response_data(response: httpx.Response, label: str) -> dict[str, Any]:
+    if response.status_code != 200:
+        raise DouyinOAuthUnavailable(f"抖音服务返回异常状态 {response.status_code}")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise DouyinOAuthUnavailable("抖音服务返回格式异常") from exc
+    if not isinstance(body, dict):
+        raise DouyinOAuthUnavailable("抖音服务返回格式异常")
+    node = body.get("data")
+    if not isinstance(node, dict):
+        raise DouyinOAuthUnavailable(f"抖音服务未返回{label}")
+    return node
+
+
+def _error_code(node: dict[str, Any]) -> int:
+    try:
+        return int(str(node.get("error_code")))
+    except (TypeError, ValueError) as exc:
+        raise DouyinOAuthUnavailable("抖音服务返回格式异常") from exc
 
 
 def _error_message(node: dict[str, Any], error_code: int) -> str:

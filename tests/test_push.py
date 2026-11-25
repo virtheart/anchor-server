@@ -119,16 +119,24 @@ def test_build_push_payload_uses_payload_and_startapp() -> None:
         body="写周报",
         data={"type": "notification", "notification_id": "abc"},
         xiaomi_channel_id="xm-channel",
+        oppo_channel_id="oppo-channel",
+        oppo_category="IM",
+        oppo_notify_level=2,
+        vivo_category="IM",
     )
 
     notification = push_message["notification"]
     assert notification["click_type"] == "payload"
     assert json.loads(notification["payload"])["notification_id"] == "abc"
     assert push_channel["android"]["ups"]["notification"]["click_type"] == "startapp"
-    assert (
-        push_channel["android"]["ups"]["options"]["XM"]["/extra.channel_id"]
-        == "xm-channel"
-    )
+    options = push_channel["android"]["ups"]["options"]
+    assert options["XM"]["/extra.channel_id"] == "xm-channel"
+    assert options["OP"] == {
+        "/channel_id": "oppo-channel",
+        "/category": "IM",
+        "/notify_level": 2,
+    }
+    assert options["VV"] == {"/category": "IM"}
     assert push_channel["ios"]["aps"]["alert"]["title"] == "任务提醒"
     assert json.loads(push_channel["ios"]["payload"])["type"] == "notification"
 
@@ -144,7 +152,7 @@ async def test_send_notification_refreshes_token_once(
         master_secret="master",
     )
     tokens = ["stale", "fresh"]
-    calls: list[str | None] = []
+    calls: list[tuple[str, str | None]] = []
 
     async def fake_get_token(_settings: GetuiSettings, *, refresh: bool = False) -> str:
         return tokens.pop(0)
@@ -152,15 +160,28 @@ async def test_send_notification_refreshes_token_once(
     async def fake_request(
         _settings: GetuiSettings,
         _method: str,
-        _path: str,
+        path: str,
         *,
         token: str | None = None,
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        calls.append(token)
+        calls.append((path, token))
         if token == "stale":
             return {"code": 10001, "msg": "token expired"}
-        return {"code": 0, "msg": "ok", "data": {}}
+        if path == "/push/list/message":
+            return {"code": 0, "msg": "ok", "data": {"taskid": "task-1"}}
+        assert body is not None
+        cids = body["audience"]["cid"]
+        return {
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "task-1": {
+                    cid: "successed_online" if cid == "cid-1" else "successed_offline"
+                    for cid in cids
+                }
+            },
+        }
 
     monkeypatch.setattr(getui, "get_token", fake_get_token)
     monkeypatch.setattr(getui, "_request", fake_request)
@@ -173,8 +194,179 @@ async def test_send_notification_refreshes_token_once(
         data={"type": "notification"},
     )
 
-    assert calls == ["stale", "fresh"]
+    assert calls == [
+        ("/push/list/message", "stale"),
+        ("/push/list/message", "fresh"),
+        ("/push/list/cid", "fresh"),
+    ]
     assert result.accepted == 2
+    assert result.failed == 0
+    assert result.detail["task_id"] == "task-1"
+
+
+async def test_send_notification_chunks_cids_and_counts_partial_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_obj = GetuiSettings(
+        enabled=True,
+        app_id="app",
+        app_key="key",
+        app_secret="secret",
+        master_secret="master",
+    )
+    cids = [f"cid-{index}" for index in range(205)]
+    chunk_sizes: list[int] = []
+
+    async def fake_get_token(_settings: GetuiSettings, *, refresh: bool = False) -> str:
+        return "token"
+
+    async def fake_request(
+        _settings: GetuiSettings,
+        _method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if path == "/push/list/message":
+            return {"code": 0, "msg": "ok", "data": {"taskid": "task-batch"}}
+        assert path == "/push/list/cid"
+        assert body is not None
+        assert body["taskid"] == "task-batch"
+        assert body["is_async"] is False
+        chunk = body["audience"]["cid"]
+        chunk_sizes.append(len(chunk))
+        if len(chunk_sizes) == 1:
+            return {
+                "code": 0,
+                "msg": "ok",
+                "data": {
+                    "task-batch": {
+                        cid: "successed_ignore" if cid == "cid-0" else "successed_offline"
+                        for cid in chunk
+                    }
+                },
+            }
+        return {"code": 10003, "msg": "vendor rejected", "data": {}}
+
+    monkeypatch.setattr(getui, "get_token", fake_get_token)
+    monkeypatch.setattr(getui, "_request", fake_request)
+
+    result = await getui.send_notification(
+        settings_obj,
+        cids=cids,
+        title="标题",
+        body="正文",
+        data={"type": "announcement"},
+    )
+
+    assert chunk_sizes == [200, 5]
+    assert result.accepted == 199
+    assert result.failed == 6
+    assert result.code == -1
+    assert "successed_ignore: 1" in result.message
+    assert "vendor rejected" in result.message
+
+
+async def test_send_notification_uses_collaboration_xiaomi_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_obj = GetuiSettings(
+        enabled=True,
+        app_id="app",
+        app_key="key",
+        app_secret="secret",
+        master_secret="master",
+        xiaomi_channel_id="167666",
+        xiaomi_collaboration_channel_id="167667",
+    )
+    created_bodies: list[dict[str, Any]] = []
+
+    async def fake_get_token(_settings: GetuiSettings, *, refresh: bool = False) -> str:
+        return "token"
+
+    async def fake_request(
+        _settings: GetuiSettings,
+        _method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if path == "/push/list/message":
+            assert body is not None
+            created_bodies.append(body)
+            return {"code": 0, "msg": "ok", "data": {"taskid": "task-channel"}}
+        return {
+            "code": 0,
+            "msg": "ok",
+            "data": {"task-channel": {"cid-1": "successed_offline"}},
+        }
+
+    monkeypatch.setattr(getui, "get_token", fake_get_token)
+    monkeypatch.setattr(getui, "_request", fake_request)
+
+    result = await getui.send_notification(
+        settings_obj,
+        cids=["cid-1"],
+        title="新评论",
+        body="有一条新评论",
+        data={"type": "notification", "kind": "comment_added"},
+    )
+
+    assert result.accepted == 1
+    options = created_bodies[0]["push_channel"]["android"]["ups"]["options"]
+    assert options["XM"]["/extra.channel_id"] == "167667"
+
+
+async def test_send_notification_refreshes_expired_chunk_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_obj = GetuiSettings(
+        enabled=True,
+        app_id="app",
+        app_key="key",
+        app_secret="secret",
+        master_secret="master",
+    )
+    tokens = ["fresh", "refreshed"]
+    chunk_tokens: list[str | None] = []
+
+    async def fake_get_token(_settings: GetuiSettings, *, refresh: bool = False) -> str:
+        return tokens.pop(0)
+
+    async def fake_request(
+        _settings: GetuiSettings,
+        _method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if path == "/push/list/message":
+            return {"code": 0, "msg": "ok", "data": {"taskid": "task-refresh"}}
+        chunk_tokens.append(token)
+        if token == "fresh":
+            return {"code": 10001, "msg": "token expired"}
+        return {
+            "code": 0,
+            "msg": "ok",
+            "data": {"task-refresh": {"cid-1": "successed_online"}},
+        }
+
+    monkeypatch.setattr(getui, "get_token", fake_get_token)
+    monkeypatch.setattr(getui, "_request", fake_request)
+
+    result = await getui.send_notification(
+        settings_obj,
+        cids=["cid-1"],
+        title="标题",
+        body="正文",
+        data={"type": "notification"},
+    )
+
+    assert chunk_tokens == ["fresh", "refreshed"]
+    assert result.accepted == 1
     assert result.failed == 0
 
 

@@ -4,6 +4,8 @@ from typing import Any
 import httpx
 
 from app.services.oauth_settings import XiaomiOAuthSettings
+from app.services.otp import OtpTargetError
+from app.services.otp import normalize_phone as normalize_cn_phone
 
 XIAOMI_USERINFO_URL = "https://account.xiaomi.com/oauth2/userInfo"
 
@@ -104,14 +106,12 @@ async def fetch_one_click_identity(
 
 def normalize_phone(identity: XiaomiIdentity) -> str | None:
     country_code = (identity.phone_country_code or "").strip()
-    pure_phone = "".join(ch for ch in (identity.pure_phone or "") if ch.isdigit())
-    if pure_phone and country_code in ("", "+86"):
-        return pure_phone[:20]
-    if identity.phone:
-        digits = "".join(ch for ch in identity.phone if ch.isdigit())
-        if digits:
-            return f"+{digits}"[:20]
-    return None
+    if country_code not in ("", "+86", "86", "0086"):
+        raise OtpTargetError("仅支持中国大陆手机号")
+    raw_phone = identity.pure_phone or identity.phone
+    if not raw_phone:
+        return None
+    return normalize_cn_phone(raw_phone)
 
 
 def _first_text(data: dict[str, Any], *keys: str) -> str | None:

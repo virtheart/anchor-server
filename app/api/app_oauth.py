@@ -415,7 +415,10 @@ async def xiaomi_one_click(
     except XiaomiOAuthError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    phone = normalize_phone(identity)
+    try:
+        phone = normalize_phone(identity)
+    except OtpTargetError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if not phone:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -423,9 +426,7 @@ async def xiaomi_one_click(
         )
 
     client_ip = get_client_ip(request)
-    user, is_new_user = await _resolve_user(
-        db, identity, phone, registration_ip=client_ip
-    )
+    user, is_new_user = await _resolve_user(db, identity, phone, registration_ip=client_ip)
     if user.status != "active":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="账号已被停用")
 
@@ -473,6 +474,7 @@ async def _login_with_identity(
 
     _touch_identity(
         stored,
+        provider=provider,
         open_id=identity.open_id,
         claims=identity.claims,
         now=datetime.now(UTC),
@@ -510,6 +512,7 @@ async def _register_with_ticket(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="账号已被停用")
         _touch_identity(
             stored,
+            provider=provider,
             open_id=account.open_id,
             claims=account.claims,
             now=now,
@@ -602,6 +605,7 @@ async def _bind_with_ticket(
             )
         _touch_identity(
             stored,
+            provider=provider,
             open_id=account.open_id,
             claims=account.claims,
             now=now,
@@ -705,19 +709,23 @@ async def _find_identity(
 def _touch_identity(
     stored: AppUserIdentity,
     *,
+    provider: str,
     open_id: str | None,
     claims: dict[str, object],
     now: datetime,
 ) -> None:
     if open_id:
         stored.open_id = open_id
+    nickname, avatar_url = profile_of(provider, claims)
+    if nickname:
+        stored.nickname = nickname
+    if avatar_url:
+        stored.avatar_url = avatar_url
     stored.raw_profile = claims
     stored.last_login_at = now
 
 
-def _identity_row(
-    user_id: UUID, account: PendingOAuthAccount, now: datetime
-) -> AppUserIdentity:
+def _identity_row(user_id: UUID, account: PendingOAuthAccount, now: datetime) -> AppUserIdentity:
     nickname, avatar_url = profile_of(account.provider, account.claims)
     return AppUserIdentity(
         app_user_id=user_id,
@@ -772,9 +780,7 @@ async def _read_identity_ticket(ticket: str, *, provider: str) -> PendingOAuthAc
     return account
 
 
-def _token_response(
-    issued: IssuedSession, user: AppUser, *, is_new_user: bool
-) -> TokenResponse:
+def _token_response(issued: IssuedSession, user: AppUser, *, is_new_user: bool) -> TokenResponse:
     return TokenResponse(
         access_token=issued.access_token,
         expires_in=issued.expires_in,

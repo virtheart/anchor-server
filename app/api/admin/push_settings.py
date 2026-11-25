@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -29,6 +29,7 @@ class PushTestIn(BaseModel):
     cid: str = Field(min_length=8, max_length=160)
     title: str = Field(default="Anchor 推送测试", min_length=1, max_length=100)
     body: str = Field(default="如果你看到这条通知，个推通道已打通。", min_length=1, max_length=300)
+    kind: Literal["task_reminder", "comment_added"] = "task_reminder"
 
 
 class PushTestOut(BaseModel):
@@ -101,7 +102,7 @@ async def send_test_push(
             cids=[payload.cid.strip()],
             title=payload.title.strip(),
             body=payload.body.strip(),
-            data={"type": "push_test"},
+            data={"type": "push_test", "kind": payload.kind},
             ttl_seconds=600,
         )
     except getui.GetuiError as exc:

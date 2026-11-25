@@ -178,6 +178,39 @@ async def _put_top3(
     assert response.status_code == 200, response.text
 
 
+async def test_weekly_insights_count_recurring_completions_by_occurrence_date(
+    client: httpx.AsyncClient,
+    user: InsightTestUser,
+) -> None:
+    previous_monday = _monday() - timedelta(days=7)
+    response = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "每日复盘",
+            "scheduled_on": previous_monday.isoformat(),
+            "repeat_kind": "daily",
+        },
+    )
+    assert response.status_code == 201, response.text
+    task_id = response.json()["id"]
+    for offset in (0, 1):
+        day = previous_monday + timedelta(days=offset)
+        completed = await client.patch(
+            f"/api/app/tasks/{task_id}",
+            headers=user.headers,
+            json={"done": True, "on": day.isoformat()},
+        )
+        assert completed.status_code == 200, completed.text
+
+    data = await _weeks(client, user.headers)
+    week = data["weeks"][1]
+    assert week["week_start"] == previous_monday.isoformat()
+    assert week["tasks_done"] == 2
+    assert week["days"] == [1, 1, 0, 0, 0, 0, 0]
+    assert week["active_days"] == 2
+
+
 async def test_weekly_overview_counts_only_real_completions(
     client: httpx.AsyncClient,
     user: InsightTestUser,

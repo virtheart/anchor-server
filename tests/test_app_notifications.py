@@ -18,6 +18,7 @@ from app.models.notification import Notification
 from app.services.reminders import (
     process_due_briefs,
     process_due_habit_reminders,
+    process_due_reminders,
 )
 
 
@@ -375,6 +376,62 @@ async def test_notification_preferences_roundtrip_extended(
     assert conflict.status_code == 422
 
 
+async def test_recurring_reminders_use_occurrence_state_and_timezone(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    zone = ZoneInfo("Pacific/Kiritimati")
+    await _add_profile(user.id, timezone=zone.key, quiet_hours_enabled=False)
+    today = datetime.combine(datetime.now(UTC).date(), time(0), tzinfo=zone).date()
+
+    async def create_recurring(title: str) -> str:
+        response = await client.post(
+            "/api/app/tasks",
+            headers=user.headers,
+            json={
+                "title": title,
+                "scheduled_on": today.isoformat(),
+                "scheduled_time": "09:00",
+                "reminder": "at_time",
+                "repeat_kind": "daily",
+            },
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    done_id = await create_recurring("今天已完成")
+    open_id = await create_recurring("今天待完成")
+    completed = await client.patch(
+        f"/api/app/tasks/{done_id}",
+        headers=user.headers,
+        json={"done": True, "on": today.isoformat()},
+    )
+    assert completed.status_code == 200, completed.text
+
+    async def reminder_task_ids() -> set[str]:
+        async with SessionLocal() as db:
+            rows = (
+                await db.scalars(
+                    select(Notification).where(
+                        Notification.app_user_id == user.id,
+                        Notification.kind == "task_reminder",
+                    )
+                )
+            ).all()
+            return {str(item.task_id) for item in rows if item.task_id is not None}
+
+    now = datetime.combine(today, time(9, 5), tzinfo=zone).astimezone(UTC)
+    await process_due_reminders(now=now)
+    assert await reminder_task_ids() == {open_id}
+    await process_due_reminders(now=now)
+    assert await reminder_task_ids() == {open_id}
+
+    tomorrow = datetime.combine(today + timedelta(days=1), time(9, 5), tzinfo=zone)
+    await process_due_reminders(now=tomorrow.astimezone(UTC))
+    assert await reminder_task_ids() == {done_id, open_id}
+
+
 async def test_task_reminder_respects_quiet_hours(
     client: httpx.AsyncClient,
     make_user: Callable[[], Awaitable[NotifyUser]],
@@ -418,9 +475,7 @@ async def test_task_reminder_clamps_past_advance_to_scheduled_time(
 ) -> None:
     user = await make_user()
     zone = ZoneInfo("Asia/Shanghai")
-    target = (datetime.now(zone) + timedelta(minutes=5)).replace(
-        second=0, microsecond=0
-    )
+    target = (datetime.now(zone) + timedelta(minutes=5)).replace(second=0, microsecond=0)
 
     response = await client.post(
         "/api/app/tasks",
@@ -468,6 +523,56 @@ async def test_habit_reminder_respects_quiet_hours(
         )
     assert len(items) == 1
     assert items[0].kind == "habit_reminder"
+
+
+async def test_morning_brief_counts_recurring_and_span_occurrences(
+    client: httpx.AsyncClient,
+    make_user: Callable[[], Awaitable[NotifyUser]],
+) -> None:
+    user = await make_user()
+    await _add_profile(user.id, morning_brief_time=time(7, 45))
+    zone = ZoneInfo("Asia/Shanghai")
+    today = datetime.now(zone).date()
+    yesterday = today - timedelta(days=1)
+    recurring = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "每日重复",
+            "scheduled_on": yesterday.isoformat(),
+            "repeat_kind": "daily",
+        },
+    )
+    assert recurring.status_code == 201, recurring.text
+    span = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "跨日区间",
+            "scheduled_on": yesterday.isoformat(),
+            "end_on": (today + timedelta(days=1)).isoformat(),
+            "reminder": "none",
+        },
+    )
+    assert span.status_code == 201, span.text
+    completed = await client.patch(
+        f"/api/app/tasks/{recurring.json()['id']}",
+        headers=user.headers,
+        json={"done": True, "on": today.isoformat()},
+    )
+    assert completed.status_code == 200, completed.text
+
+    moment = datetime.combine(today, time(7, 45), tzinfo=zone) + timedelta(seconds=30)
+    await process_due_briefs(now=moment.astimezone(UTC))
+    async with SessionLocal() as db:
+        item = await db.scalar(
+            select(Notification).where(
+                Notification.app_user_id == user.id,
+                Notification.kind == "morning_brief",
+            )
+        )
+    assert item is not None
+    assert "1 项待办，已完成 1 项" in item.body
 
 
 async def test_morning_brief_scheduler_creates_and_dedupes(

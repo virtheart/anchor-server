@@ -23,7 +23,14 @@ from app.models.notification import Notification
 from app.models.push import AppDeviceToken, PushCampaign
 from app.models.settings import AppSetting
 from app.models.sharing import ProjectInvitation, ProjectMember
-from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
+from app.models.task import (
+    Project,
+    ProjectSection,
+    Task,
+    TaskRecurrenceState,
+    TaskSeries,
+    TaskSubtask,
+)
 from app.models.top3_annotation import Top3Annotation
 
 __all__ = [
@@ -63,6 +70,7 @@ __all__ = [
     "TaskActivity",
     "TaskAttachment",
     "TaskComment",
+    "TaskRecurrenceState",
     "TaskSeries",
     "TaskSubtask",
     "Top3Annotation",

@@ -20,7 +20,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -28,6 +28,7 @@ from app.core.db import SessionLocal
 from app.models.app_user import AppUserProfile
 from app.models.sharing import ProjectMember
 from app.models.task import Project, Task
+from app.services import task_recurrence as recurrence
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ TASK_INDEX_SETTINGS: dict[str, Any] = {
         "priority",
         "completed",
         "skipped",
+        "is_recurring",
         "deleted",
         "assignee_user_id",
         "scheduled_ts",
@@ -132,12 +134,8 @@ async def ensure_indexes(*, wait: bool = True) -> None:
             (projects_index(), PROJECT_INDEX_SETTINGS),
         ):
             if await _request("GET", f"/indexes/{uid}", allow_not_found=True) is None:
-                await _request(
-                    "POST", "/indexes", json={"uid": uid, "primaryKey": "id"}
-                )
-            settings_task = await _request(
-                "PATCH", f"/indexes/{uid}/settings", json=definition
-            )
+                await _request("POST", "/indexes", json={"uid": uid, "primaryKey": "id"})
+            settings_task = await _request("PATCH", f"/indexes/{uid}/settings", json=definition)
             if wait:
                 await _wait_task((settings_task or {}).get("taskUid"))
         _ready = True
@@ -182,6 +180,7 @@ def _task_document(task: Task, visible_user_ids: Sequence[str]) -> dict[str, Any
         "priority": task.priority,
         "completed": task.completed_at is not None,
         "skipped": task.skipped_at is not None,
+        "is_recurring": task.series_id is not None,
         "deleted": task.deleted_at is not None,
         "assignee_user_id": str(task.assignee_user_id) if task.assignee_user_id else None,
         "scheduled_ts": _scheduled_ts(task.scheduled_on),
@@ -200,9 +199,7 @@ def _project_document(project: Project, visible_user_ids: Sequence[str]) -> dict
     }
 
 
-async def _member_map(
-    db: AsyncSession, project_ids: Iterable[UUID]
-) -> dict[UUID, set[str]]:
+async def _member_map(db: AsyncSession, project_ids: Iterable[UUID]) -> dict[UUID, set[str]]:
     ids = list({pid for pid in project_ids if pid is not None})
     if not ids:
         return {}
@@ -226,18 +223,14 @@ def _visible(owner_id: UUID, project_id: UUID | None, members: dict[UUID, set[st
 async def _upsert(index: str, documents: list[dict[str, Any]]) -> None:
     if not documents:
         return
-    result = await _request(
-        "POST", f"/indexes/{index}/documents", json=documents
-    )
+    result = await _request("POST", f"/indexes/{index}/documents", json=documents)
     await _wait_task((result or {}).get("taskUid"))
 
 
 async def _delete_documents(index: str, ids: Sequence[str]) -> None:
     if not ids:
         return
-    result = await _request(
-        "POST", f"/indexes/{index}/documents/delete-batch", json=list(ids)
-    )
+    result = await _request("POST", f"/indexes/{index}/documents/delete-batch", json=list(ids))
     await _wait_task((result or {}).get("taskUid"))
 
 
@@ -270,9 +263,7 @@ async def sync_series(series_id: UUID) -> None:
     """重复任务的某次改动可能连带生成/删除其它 occurrence，按系列整体重算。"""
     await ensure_indexes()
     async with SessionLocal() as db:
-        tasks = (
-            await db.scalars(select(Task).where(Task.series_id == series_id))
-        ).all()
+        tasks = (await db.scalars(select(Task).where(Task.series_id == series_id))).all()
         if not tasks:
             return
         members = await _member_map(db, {task.project_id for task in tasks})
@@ -298,9 +289,7 @@ async def sync_project(project_id: UUID) -> None:
         visible = _visible(project.app_user_id, project_id, members)
         tasks = (
             await db.scalars(
-                select(Task).where(
-                    Task.project_id == project_id, Task.deleted_at.is_(None)
-                )
+                select(Task).where(Task.project_id == project_id, Task.deleted_at.is_(None))
             )
         ).all()
         task_documents = [_task_document(task, visible) for task in tasks]
@@ -311,9 +300,7 @@ async def sync_project(project_id: UUID) -> None:
 
 async def _delete_project_index(project_id: UUID) -> None:
     async with SessionLocal() as db:
-        task_ids = (
-            await db.scalars(select(Task.id).where(Task.project_id == project_id))
-        ).all()
+        task_ids = (await db.scalars(select(Task.id).where(Task.project_id == project_id))).all()
     await _delete_documents(tasks_index(), [str(item) for item in task_ids])
     await _delete_document(projects_index(), str(project_id))
 
@@ -333,14 +320,10 @@ async def reindex_all() -> dict[str, int]:
     task_count = 0
     project_count = 0
     async with SessionLocal() as db:
-        projects = (
-            await db.scalars(select(Project).where(Project.deleted_at.is_(None)))
-        ).all()
+        projects = (await db.scalars(select(Project).where(Project.deleted_at.is_(None)))).all()
         members = await _member_map(db, [project.id for project in projects])
         project_documents = [
-            _project_document(
-                project, _visible(project.app_user_id, project.id, members)
-            )
+            _project_document(project, _visible(project.app_user_id, project.id, members))
             for project in projects
         ]
         for start in range(0, len(project_documents), BATCH_SIZE):
@@ -348,16 +331,12 @@ async def reindex_all() -> dict[str, int]:
             project_count += len(project_documents[start : start + BATCH_SIZE])
 
         result = await db.stream_scalars(
-            select(Task).where(Task.deleted_at.is_(None)).execution_options(
-                yield_per=BATCH_SIZE
-            )
+            select(Task).where(Task.deleted_at.is_(None)).execution_options(yield_per=BATCH_SIZE)
         )
         buffer: list[dict[str, Any]] = []
         async for task in result:
             buffer.append(
-                _task_document(
-                    task, _visible(task.app_user_id, task.project_id, members)
-                )
+                _task_document(task, _visible(task.app_user_id, task.project_id, members))
             )
             if len(buffer) >= BATCH_SIZE:
                 await _upsert(tasks_index(), buffer)
@@ -406,10 +385,13 @@ def _meili_filter(
     if due is not None:
         start, end = _due_range(due, today)
         if due == "overdue":
+            parts.append("is_recurring = false")
             parts.append(f"scheduled_ts < {_scheduled_ts(today)}")
             parts.append("completed = false")
         else:
             assert start is not None and end is not None
+            # 重复主记录的 scheduled_on 是系列锚点；日期命中的 occurrence 由数据库补选。
+            parts.append("is_recurring = false")
             parts.append(f"scheduled_ts >= {_scheduled_ts(start)}")
             parts.append(f"scheduled_ts <= {_scheduled_ts(end)}")
     if priority is not None:
@@ -458,45 +440,40 @@ def _task_summary(task: Task) -> dict[str, Any]:
 
 
 async def _task_summaries(
-    db: AsyncSession, ids: Sequence[UUID]
+    db: AsyncSession, ids: Sequence[UUID], *, today: date
 ) -> list[dict[str, Any]]:
     if not ids:
         return []
     tasks = (
-        await db.scalars(
-            select(Task).where(Task.id.in_(ids), Task.deleted_at.is_(None))
-        )
+        await db.scalars(select(Task).where(Task.id.in_(ids), Task.deleted_at.is_(None)))
     ).all()
+    states = await recurrence.load_recurrence_states(
+        db, [task.id for task in tasks], start=today, end=today
+    )
     by_id = {task.id: task for task in tasks}
-    return [_task_summary(by_id[item]) for item in ids if item in by_id]
+    summaries = []
+    for item in ids:
+        task = by_id.get(item)
+        if task is None:
+            continue
+        summary = _task_summary(task)
+        rule = recurrence.rule_for_task(task)
+        if rule is not None:
+            summary["done"] = recurrence.state_status(states.get(task.id, {}), today) == "done"
+            summary["scheduled_on"] = (
+                recurrence.next_occurrence(rule, today, include_on=True) or task.scheduled_on
+            )
+        summaries.append(summary)
+    return summaries
 
 
-async def _project_summaries(
-    db: AsyncSession, ids: Sequence[UUID]
-) -> list[dict[str, Any]]:
+async def _project_summaries(db: AsyncSession, ids: Sequence[UUID]) -> list[dict[str, Any]]:
     if not ids:
         return []
     projects = (
-        await db.scalars(
-            select(Project).where(Project.id.in_(ids), Project.deleted_at.is_(None))
-        )
+        await db.scalars(select(Project).where(Project.id.in_(ids), Project.deleted_at.is_(None)))
     ).all()
-    count_rows = (
-        await db.execute(
-            select(
-                Task.project_id,
-                func.count(Task.id),
-                func.count(Task.completed_at),
-            )
-            .where(Task.project_id.in_(ids), Task.deleted_at.is_(None))
-            .group_by(Task.project_id)
-        )
-    ).all()
-    counts = {
-        project_id: (int(total), int(done))
-        for project_id, total, done in count_rows
-        if project_id is not None
-    }
+    counts = await recurrence.project_completion_counts(db, list(ids))
     by_id = {project.id: project for project in projects}
     summaries = []
     for item in ids:
@@ -518,9 +495,7 @@ async def _project_summaries(
 
 
 def _accessible_condition(user_id: UUID):
-    member_projects = select(ProjectMember.project_id).where(
-        ProjectMember.app_user_id == user_id
-    )
+    member_projects = select(ProjectMember.project_id).where(ProjectMember.app_user_id == user_id)
     return or_(Task.app_user_id == user_id, Task.project_id.in_(member_projects))
 
 
@@ -551,10 +526,12 @@ async def _database_tasks(
     if due is not None:
         start, end = _due_range(due, today)
         if due == "overdue":
+            conditions.append(Task.series_id.is_(None))
             conditions.append(Task.scheduled_on < today)
             conditions.append(Task.completed_at.is_(None))
         else:
             assert start is not None and end is not None
+            conditions.append(Task.series_id.is_(None))
             conditions.append(Task.scheduled_on >= start)
             conditions.append(Task.scheduled_on <= end)
     if priority is not None:
@@ -573,15 +550,80 @@ async def _database_tasks(
             .limit(limit)
         )
     ).all()
-    return [_task_summary(task) for task in tasks]
+    summaries = [_task_summary(task) for task in tasks]
+    if due in {"today", "week"}:
+        recurring = await _database_recurring_tasks(
+            db, user_id, query, priority, assigned, today, due, limit
+        )
+        summaries = (recurring + summaries)[:limit]
+    return summaries
+
+
+async def _database_recurring_tasks(
+    db: AsyncSession,
+    user_id: UUID,
+    query: str,
+    priority: int | None,
+    assigned: bool,
+    today: date,
+    due: DuePreset,
+    limit: int,
+) -> list[dict[str, Any]]:
+    conditions = [
+        Task.deleted_at.is_(None),
+        Task.series_id.is_not(None),
+        _accessible_condition(user_id),
+    ]
+    if query:
+        pattern = f"%{query}%"
+        conditions.append(
+            or_(
+                Task.title.ilike(pattern),
+                Task.description.ilike(pattern),
+                Task.project.has(Project.name.ilike(pattern)),
+            )
+        )
+    if priority is not None:
+        conditions.append(Task.priority == priority)
+    if assigned:
+        conditions.append(Task.assignee_user_id == user_id)
+    tasks = (await db.scalars(select(Task).where(*conditions).limit(limit * 5))).all()
+    states = await recurrence.load_recurrence_states(
+        db,
+        [task.id for task in tasks],
+        start=today,
+        end=today + timedelta(days=6 if due == "week" else 0),
+    )
+    summaries = []
+    last_day = today + timedelta(days=6 if due == "week" else 0)
+    for task in tasks:
+        rule = recurrence.rule_for_task(task)
+        if rule is None:
+            continue
+        task_states = states.get(task.id, {})
+        day = today
+        planned_on: date | None = None
+        status: str | None = None
+        while day <= last_day:
+            if recurrence.is_occurrence(rule, day):
+                planned_on = day
+                status = recurrence.state_status(task_states, day)
+                break
+            day += timedelta(days=1)
+        if planned_on is not None and status != "skipped":
+            summary = _task_summary(task)
+            summary["done"] = status == "done"
+            summary["scheduled_on"] = planned_on
+            summaries.append(summary)
+            if len(summaries) >= limit:
+                break
+    return summaries
 
 
 async def _database_projects(
     db: AsyncSession, user_id: UUID, query: str, limit: int
 ) -> list[dict[str, Any]]:
-    member_projects = select(ProjectMember.project_id).where(
-        ProjectMember.app_user_id == user_id
-    )
+    member_projects = select(ProjectMember.project_id).where(ProjectMember.app_user_id == user_id)
     conditions = [
         Project.deleted_at.is_(None),
         or_(Project.app_user_id == user_id, Project.id.in_(member_projects)),
@@ -590,10 +632,7 @@ async def _database_projects(
         conditions.append(Project.name.ilike(f"%{query}%"))
     projects = (
         await db.scalars(
-            select(Project)
-            .where(*conditions)
-            .order_by(Project.created_at.desc())
-            .limit(limit)
+            select(Project).where(*conditions).order_by(Project.created_at.desc()).limit(limit)
         )
     ).all()
     return await _project_summaries(db, [project.id for project in projects])
@@ -637,9 +676,17 @@ async def search(
                 ["created_ts:desc"],
             )
             if task_ids or project_ids:
-                tasks = await _task_summaries(db, task_ids)
+                recurring_ids: list[UUID] = []
+                if not projects_only and due in {"today", "week"}:
+                    recurring_ids = [
+                        UUID(item["id"])
+                        for item in await _database_recurring_tasks(
+                            db, user_id, text, priority, assigned, today, due, limit
+                        )
+                    ]
+                tasks = await _task_summaries(db, [*recurring_ids, *task_ids], today=today)
                 projects = await _project_summaries(db, project_ids)
-                return tasks, projects, "meilisearch"
+                return tasks[:limit], projects, "meilisearch"
         except SearchUnavailable as exc:
             logger.warning("Meilisearch 查询失败，降级数据库：%s", exc)
 

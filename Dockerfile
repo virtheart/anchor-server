@@ -4,11 +4,14 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PROJECT_ENVIRONMENT=/opt/venv
 
-RUN pip install --no-cache-dir uv
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" uv
 
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+ARG UV_DEFAULT_INDEX=https://pypi.org/simple
+RUN uv sync --frozen --no-dev --no-install-project --default-index "$UV_DEFAULT_INDEX"
 
 FROM python:3.13-slim
 

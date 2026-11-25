@@ -111,12 +111,7 @@ class ProjectSection(Base):
 
 
 class TaskSeries(Base):
-    """重复任务的系列模板，只存「下一次如何生成」所需的字段。
-
-    具体某一天的任务仍是 [Task]，通过 `series_id + occurrence_index` 归属系列。
-    周 / 月重复以 [start_on] 为锚点；用户在编辑里改重复规则时锚点会移到当前
-    occurrence，避免系列从历史首条一直沿用旧星期 / 日期。
-    """
+    """重复规则模板；每条系列只有一条主 Task，按日状态存于 TaskRecurrenceState。"""
 
     __tablename__ = "task_series"
     __table_args__ = (
@@ -203,6 +198,33 @@ class TaskSeries(Base):
     )
 
 
+class TaskRecurrenceState(Base):
+    """重复任务某个计划日期的完成 / 跳过状态。
+
+    Task 主记录只表示系列本身；这里的 local_date 是完成归属日，marked_at 是实际操作时刻。
+    """
+
+    __tablename__ = "task_recurrence_states"
+    __table_args__ = (
+        CheckConstraint("status IN ('done', 'skipped')", name="ck_task_recurrence_states_status"),
+        UniqueConstraint("task_id", "local_date", name="uq_task_recurrence_states_task_date"),
+        Index("ix_task_recurrence_states_task_date", "task_id", "local_date"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, server_default=text("uuidv7()")
+    )
+    task_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False
+    )
+    local_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(8), nullable=False)
+    marked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    task: Mapped[Task] = relationship(back_populates="recurrence_states")
+
+
 class Task(Base):
     __tablename__ = "tasks"
     __table_args__ = (
@@ -253,8 +275,6 @@ class Task(Base):
             name="ck_tasks_top3_position",
         ),
         UniqueConstraint("app_user_id", "client_request_id", name="uq_tasks_user_client_request"),
-        UniqueConstraint("series_id", "occurrence_index", name="uq_tasks_series_occurrence"),
-        UniqueConstraint("series_id", "occurrence_on", name="uq_tasks_series_occurrence_on"),
         Index(
             "ix_tasks_user_active_schedule",
             "app_user_id",
@@ -377,6 +397,12 @@ class Task(Base):
         back_populates="task",
         cascade="all, delete-orphan",
         order_by="TaskSubtask.position",
+        lazy="selectin",
+    )
+    recurrence_states: Mapped[list[TaskRecurrenceState]] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+        order_by="TaskRecurrenceState.local_date",
         lazy="selectin",
     )
 

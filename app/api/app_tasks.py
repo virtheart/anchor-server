@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,9 +14,17 @@ from app.core.config import settings
 from app.core.db import get_session
 from app.models.app_user import AppUser, AppUserProfile
 from app.models.sharing import ProjectInvitation, ProjectMember
-from app.models.task import Project, ProjectSection, Task, TaskSeries, TaskSubtask
+from app.models.task import (
+    Project,
+    ProjectSection,
+    Task,
+    TaskRecurrenceState,
+    TaskSeries,
+    TaskSubtask,
+)
 from app.services import plan_limits, search_events
 from app.services import sharing as sharing_service
+from app.services import task_recurrence as recurrence
 from app.services import top3_annotations as top3_annotation_service
 from app.services.activity import record_activity
 from app.services.notifications import emit_notification, publish_notifications
@@ -51,8 +59,18 @@ class SubtaskOut(BaseModel):
     position: int
 
 
+class RecurrenceStateOut(BaseModel):
+    local_date: date
+    status: Literal["done", "skipped"]
+    marked_at: datetime
+
+
 class TaskOut(BaseModel):
     id: UUID
+    context_on: date
+    series_start_on: date | None = None
+    missed_on: date | None = None
+    recurrence_states: list[RecurrenceStateOut] = Field(default_factory=list)
     title: str
     description: str
     project_id: UUID | None
@@ -99,10 +117,30 @@ class TaskOut(BaseModel):
     updated_at: datetime
 
     @classmethod
-    def from_model(cls, task: Task) -> "TaskOut":
+    def from_model(
+        cls,
+        task: Task,
+        *,
+        on: date,
+        series_start_on: date | None = None,
+        missed_on: date | None = None,
+        recurrence_states: list[RecurrenceStateOut] | None = None,
+        occurrence_on: date | None = None,
+        occurrence_index: int | None = None,
+        done: bool | None = None,
+        completed_at: datetime | None = None,
+        skipped: bool | None = None,
+        skipped_at: datetime | None = None,
+        remind_at: datetime | None = None,
+        daily_reminds: list[datetime] | None = None,
+    ) -> "TaskOut":
         subtasks = list(task.subtasks)
         return cls(
             id=task.id,
+            context_on=on,
+            series_start_on=series_start_on,
+            missed_on=missed_on,
+            recurrence_states=recurrence_states or [],
             title=task.title,
             description=task.description,
             project_id=task.project_id,
@@ -111,10 +149,10 @@ class TaskOut(BaseModel):
             section_id=task.section_id,
             section_name=task.section.name if task.section else None,
             priority=task.priority,
-            done=task.completed_at is not None,
-            completed_at=task.completed_at,
-            skipped=task.skipped_at is not None,
-            skipped_at=task.skipped_at,
+            done=task.completed_at is not None if done is None else done,
+            completed_at=task.completed_at if completed_at is None else completed_at,
+            skipped=task.skipped_at is not None if skipped is None else skipped,
+            skipped_at=task.skipped_at if skipped_at is None else skipped_at,
             triaged=task.triaged_at is not None,
             triaged_at=task.triaged_at,
             today_group=task.today_group,
@@ -122,18 +160,21 @@ class TaskOut(BaseModel):
             top3_position=task.top3_position,
             is_highlighted=task.is_highlighted,
             series_id=task.series_id,
-            occurrence_on=task.occurrence_on,
-            occurrence_index=task.occurrence_index,
+            occurrence_on=(task.occurrence_on if occurrence_on is None else occurrence_on),
+            occurrence_index=(
+                task.occurrence_index if occurrence_index is None else occurrence_index
+            ),
             scheduled_on=task.scheduled_on,
             scheduled_time=task.scheduled_time.strftime("%H:%M") if task.scheduled_time else None,
             duration_minutes=task.duration_minutes,
             reminder=task.reminder,
             remind_at_place=task.remind_at_place,
-            remind_at=task.remind_at,
+            remind_at=task.remind_at if remind_at is None else remind_at,
             end_on=task.end_on,
             daily_reminder_time=(
                 task.daily_reminder_time.strftime("%H:%M") if task.daily_reminder_time else None
             ),
+            daily_reminds=daily_reminds or [],
             repeat_kind=task.repeat_kind,
             repeat_weekdays=list(task.repeat_weekdays),
             repeat_end=task.repeat_end,
@@ -347,6 +388,7 @@ class TaskCreate(_TaskPayload):
 class TaskUpdate(_TaskPayload):
     subtasks: list[SubtaskInput] | None = None
     skipped: bool | None = None
+    on: date | None = None
     scope: EditScope = "this"
 
 
@@ -421,6 +463,7 @@ def _reminder_days(
     remind_at: datetime | None,
     timezone: str,
     now: datetime,
+    repeat_rule: recurrence.RecurrenceRule | None = None,
 ) -> set[date]:
     """这次操作会在哪些自然日新增提醒；额度按天独立计算。"""
     if reminder == "none" or scheduled_on is None:
@@ -430,10 +473,20 @@ def _reminder_days(
     except (ZoneInfoNotFoundError, ValueError):
         zone = ZoneInfo("Asia/Shanghai")
     days: set[date] = set()
+    today = now.astimezone(zone).date()
+    if repeat_rule is not None:
+        # 无限重复只能预扣一个有限窗口；避免仅检查下一个 occurrence 而放行后续超额。
+        horizon = min(
+            repeat_rule.last_on or today + timedelta(days=366),
+            today + timedelta(days=366),
+        )
+        for day in recurrence.iter_occurrences(
+            repeat_rule, start=max(today, repeat_rule.start_on), end=horizon
+        ):
+            days.add(day)
     if remind_at is not None and remind_at >= now:
         days.add(remind_at.astimezone(zone).date())
     if end_on is not None:
-        today = now.astimezone(zone).date()
         day = max(scheduled_on + timedelta(days=1), today)
         while day <= end_on:
             days.add(day)
@@ -441,29 +494,101 @@ def _reminder_days(
     return days
 
 
-async def _task_out(db: AsyncSession, task: Task, *, user_id: UUID) -> TaskOut:
-    out = TaskOut.from_model(task)
-    if (
-        task.end_on is not None
-        and task.reminder != "none"
-        and task.scheduled_on is not None
-        and task.completed_at is None
-        and task.skipped_at is None
-    ):
-        timezone, quiet_window = await _user_reminder_prefs(db, user_id)
-        try:
-            zone = ZoneInfo(timezone)
-        except (ZoneInfoNotFoundError, ValueError):
-            zone = ZoneInfo("Asia/Shanghai")
-        today = datetime.now(UTC).astimezone(zone).date()
-        first = max(task.scheduled_on + timedelta(days=1), today)
-        reminder_time = _span_reminder_time(task)
-        out.daily_reminds = [
-            compute_remind_at(day, reminder_time, task.reminder, timezone, quiet_window)
-            for day in (today + timedelta(days=offset) for offset in range(MAX_SPAN_DAYS))
-            if first <= day <= task.end_on
+async def _task_out(
+    db: AsyncSession,
+    task: Task,
+    *,
+    user_id: UUID,
+    on: date | None = None,
+    states: dict[date, TaskRecurrenceState] | None = None,
+    reminder_prefs: tuple[str, tuple[time, time] | None] | None = None,
+) -> TaskOut:
+    if reminder_prefs is None:
+        reminder_prefs = await _user_reminder_prefs(db, task.app_user_id)
+    timezone, quiet_window = reminder_prefs
+    try:
+        zone = ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("Asia/Shanghai")
+    context_on = on or datetime.now(UTC).astimezone(zone).date()
+    rule = recurrence.rule_for_task(task)
+    if rule is None:
+        out = TaskOut.from_model(task, on=context_on)
+        if (
+            task.end_on is not None
+            and task.reminder != "none"
+            and task.scheduled_on is not None
+            and task.completed_at is None
+            and task.skipped_at is None
+        ):
+            first = max(task.scheduled_on + timedelta(days=1), context_on)
+            reminder_time = _span_reminder_time(task)
+            out.daily_reminds = [
+                remind_at
+                for day in (context_on + timedelta(days=offset) for offset in range(MAX_SPAN_DAYS))
+                if first <= day <= task.end_on
+                if (
+                    remind_at := compute_remind_at(
+                        day, reminder_time, task.reminder, timezone, quiet_window
+                    )
+                )
+                is not None
+            ]
+        return out
+
+    if states is None:
+        states = (await recurrence.load_recurrence_states(db, [task.id])).get(task.id, {})
+    status = recurrence.state_status(states, context_on)
+    index = recurrence.occurrence_index(rule, context_on)
+    window_start = context_on - timedelta(days=366)
+    window_end = context_on + timedelta(days=366)
+    visible_states = [
+        RecurrenceStateOut(
+            local_date=state.local_date,
+            status=state.status,
+            marked_at=state.marked_at,
+        )
+        for state in sorted(states.values(), key=lambda item: item.local_date)
+        if window_start <= state.local_date <= window_end
+    ]
+    out = TaskOut.from_model(
+        task,
+        on=context_on,
+        series_start_on=rule.start_on,
+        missed_on=recurrence.missed_on(rule, context_on, states),
+        recurrence_states=visible_states,
+        done=status == "done",
+        completed_at=states[context_on].marked_at if status == "done" else None,
+        skipped=status == "skipped",
+        skipped_at=states[context_on].marked_at if status == "skipped" else None,
+    )
+    # occurrence_on/index 是上下文日期的虚拟值；非 occurrence 日期必须为 null。
+    out.occurrence_on = context_on if index is not None else None
+    out.occurrence_index = index
+    out.scheduled_on = rule.start_on
+    if task.reminder != "none":
+        pending_days = [
+            day
+            for day in recurrence.iter_occurrences(
+                rule, start=context_on, end=context_on + timedelta(days=366 * 8)
+            )
+            if recurrence.state_status(states, day) is None
         ]
-        out.daily_reminds = [item for item in out.daily_reminds if item is not None]
+        reminders = [
+            remind_at
+            for day in pending_days[:91]
+            if (
+                remind_at := compute_remind_at(
+                    day, task.scheduled_time, task.reminder, timezone, quiet_window
+                )
+            )
+            is not None
+        ]
+        out.remind_at = reminders[0] if reminders else None
+        out.daily_reminds = reminders[1:91]
+    else:
+        out.remind_at = None
+        out.daily_reminds = []
     return out
 
 
@@ -489,60 +614,6 @@ def _normalise_repeat(
         end_on if end == "on_date" else None,
         count if end == "after_count" else None,
     )
-
-
-def _matches_repeat(
-    day: date,
-    *,
-    kind: str,
-    weekdays: list[int],
-    start_on: date,
-) -> bool:
-    if kind == "daily":
-        return True
-    if kind == "weekdays":
-        return day.isoweekday() <= 5
-    if kind == "weekly":
-        return day.isoweekday() == start_on.isoweekday()
-    if kind == "monthly":
-        return day.day == start_on.day
-    if kind == "custom":
-        return day.isoweekday() in weekdays
-    return False
-
-
-def _next_occurrence_on(
-    series: TaskSeries,
-    *,
-    after: date,
-    next_index: int,
-) -> date | None:
-    if series.repeat_kind == "never":
-        return None
-    if series.repeat_end == "after_count":
-        if series.repeat_count is None or next_index > series.repeat_count:
-            return None
-    if series.repeat_end == "on_date" and series.repeat_end_on is None:
-        return None
-
-    cursor = after + timedelta(days=1)
-    # 最多向前找 5 年；每月 31 日跨 2 月这类规则也能覆盖。
-    for _ in range(366 * 5):
-        if _matches_repeat(
-            cursor,
-            kind=series.repeat_kind,
-            weekdays=list(series.repeat_weekdays),
-            start_on=series.start_on,
-        ):
-            if (
-                series.repeat_end == "on_date"
-                and series.repeat_end_on is not None
-                and cursor > series.repeat_end_on
-            ):
-                return None
-            return cursor
-        cursor += timedelta(days=1)
-    return None
 
 
 async def _user_timezone(db: AsyncSession, user_id: UUID) -> str:
@@ -607,52 +678,6 @@ def _sync_series_from_task(series: TaskSeries, task: Task, *, start_on: date | N
         series.start_on = start_on
 
 
-def _task_from_series(
-    series: TaskSeries,
-    *,
-    occurrence_on: date,
-    occurrence_index: int,
-    position: int,
-    now: datetime,
-    timezone: str,
-    quiet_window: tuple[time, time] | None = None,
-    assignee_user_id: UUID | None = None,
-) -> Task:
-    return Task(
-        app_user_id=series.app_user_id,
-        project_id=series.project_id,
-        section_id=series.section_id,
-        series_id=series.id,
-        title=series.title,
-        description=series.description,
-        priority=series.priority,
-        today_group=series.today_group,
-        scheduled_on=occurrence_on,
-        occurrence_on=occurrence_on,
-        occurrence_index=occurrence_index,
-        scheduled_time=series.scheduled_time,
-        duration_minutes=series.duration_minutes,
-        reminder=series.reminder,
-        remind_at_place=series.remind_at_place,
-        assignee_user_id=assignee_user_id,
-        remind_at=compute_remind_at(
-            occurrence_on,
-            series.scheduled_time,
-            series.reminder,
-            timezone,
-            quiet_window,
-        ),
-        repeat_kind=series.repeat_kind,
-        repeat_weekdays=list(series.repeat_weekdays),
-        repeat_end=series.repeat_end,
-        repeat_end_on=series.repeat_end_on,
-        repeat_count=series.repeat_count,
-        labels=list(series.labels),
-        triaged_at=now,
-        position=position,
-    )
-
-
 async def _next_position(db: AsyncSession, user_id: UUID) -> int:
     max_position = await db.scalar(
         select(func.coalesce(func.max(Task.position), -1)).where(
@@ -661,101 +686,6 @@ async def _next_position(db: AsyncSession, user_id: UUID) -> int:
         )
     )
     return int(max_position or 0) + 1
-
-
-async def _ensure_next_occurrence(
-    db: AsyncSession,
-    task: Task,
-    *,
-    now: datetime,
-) -> Task | None:
-    """完成后只生成下一条；系列行加锁，重复提交不会重复生成。"""
-    if task.series_id is None or task.occurrence_on is None or task.occurrence_index is None:
-        return None
-    series = await db.scalar(
-        select(TaskSeries)
-        .where(
-            TaskSeries.id == task.series_id,
-            TaskSeries.app_user_id == task.app_user_id,
-            TaskSeries.deleted_at.is_(None),
-        )
-        .with_for_update()
-    )
-    if series is None:
-        return None
-
-    next_index = task.occurrence_index + 1
-    existing = await db.scalar(
-        select(Task).where(
-            Task.series_id == series.id,
-            Task.occurrence_index == next_index,
-        )
-    )
-    if existing is not None:
-        return existing
-
-    next_on = _next_occurrence_on(series, after=task.occurrence_on, next_index=next_index)
-    if next_on is None:
-        return None
-
-    timezone, quiet_window = await _user_reminder_prefs(db, task.app_user_id)
-    next_task = _task_from_series(
-        series,
-        occurrence_on=next_on,
-        occurrence_index=next_index,
-        position=await _next_position(db, task.app_user_id),
-        now=now,
-        timezone=timezone,
-        quiet_window=quiet_window,
-        assignee_user_id=task.assignee_user_id,
-    )
-    db.add(next_task)
-    await db.flush()
-    return next_task
-
-
-async def _remove_pending_occurrences(
-    db: AsyncSession,
-    series: TaskSeries,
-    *,
-    exclude_id: UUID | None = None,
-) -> None:
-    """未完成的未来 occurrence 还没产生历史价值，直接物理删除。
-
-    系列编辑会重新生成同一 occurrence_index，软删除会撞唯一约束。
-    """
-    conditions = [
-        Task.series_id == series.id,
-        Task.completed_at.is_(None),
-        Task.skipped_at.is_(None),
-    ]
-    if exclude_id is not None:
-        conditions.append(Task.id != exclude_id)
-    await db.execute(delete(Task).where(*conditions))
-
-
-async def _regenerate_pending_occurrence(
-    db: AsyncSession,
-    series: TaskSeries,
-    *,
-    now: datetime,
-    keep_id: UUID | None = None,
-) -> None:
-    await _remove_pending_occurrences(db, series, exclude_id=keep_id)
-    latest = await db.scalar(
-        select(Task)
-        .where(
-            Task.series_id == series.id,
-            Task.deleted_at.is_(None),
-        )
-        .order_by(Task.occurrence_index.desc())
-        .limit(1)
-    )
-    if latest is None:
-        return
-    if latest.completed_at is None and latest.skipped_at is None:
-        return
-    await _ensure_next_occurrence(db, latest, now=now)
 
 
 async def _resolve_project_section(
@@ -884,25 +814,7 @@ async def _clear_other_highlights(
 
 
 async def _project_counts(db: AsyncSession, project_ids: list[UUID]) -> dict[UUID, tuple[int, int]]:
-    if not project_ids:
-        return {}
-    result = await db.execute(
-        select(
-            Task.project_id,
-            func.count(Task.id),
-            func.count(Task.completed_at),
-        )
-        .where(
-            Task.deleted_at.is_(None),
-            Task.project_id.in_(project_ids),
-        )
-        .group_by(Task.project_id)
-    )
-    return {
-        project_id: (int(total), int(done))
-        for project_id, total, done in result.all()
-        if project_id is not None
-    }
+    return await recurrence.project_completion_counts(db, project_ids)
 
 
 async def _project_member_counts(db: AsyncSession, project_ids: list[UUID]) -> dict[UUID, int]:
@@ -1065,6 +977,7 @@ async def list_tasks(
     project_id: UUID | None = None,
     unprojected: bool = False,
     completed: bool | None = None,
+    on: date | None = None,
     scheduled_on: date | None = None,
     scheduled_from: date | None = None,
     scheduled_to: date | None = None,
@@ -1073,8 +986,6 @@ async def list_tasks(
     limit: Annotated[int, Query(ge=1, le=500)] = 500,
 ) -> list[TaskOut]:
     conditions = [Task.deleted_at.is_(None)]
-    if not include_skipped:
-        conditions.append(Task.skipped_at.is_(None))
     if project_id is not None:
         # 项目内任务对所有成员可见；个人查询仍然只看自己创建的任务。
         await sharing_service.project_access(db, auth.user.id, project_id)
@@ -1098,25 +1009,37 @@ async def list_tasks(
             conditions.append(Task.project_id.is_(None))
     if completed is not None:
         conditions.append(
-            Task.completed_at.is_not(None) if completed else Task.completed_at.is_(None)
+            or_(
+                Task.series_id.is_not(None),
+                Task.completed_at.is_not(None) if completed else Task.completed_at.is_(None),
+            )
         )
     if scheduled_on is not None:
         conditions.append(
-            and_(
-                Task.scheduled_on <= scheduled_on,
-                or_(Task.end_on.is_(None), Task.end_on >= scheduled_on),
+            or_(
+                Task.series_id.is_not(None),
+                and_(
+                    Task.scheduled_on <= scheduled_on,
+                    or_(Task.end_on.is_(None), Task.end_on >= scheduled_on),
+                ),
             )
         )
     if scheduled_from is not None:
-        conditions.append(func.coalesce(Task.end_on, Task.scheduled_on) >= scheduled_from)
+        conditions.append(
+            or_(
+                Task.series_id.is_not(None),
+                func.coalesce(Task.end_on, Task.scheduled_on) >= scheduled_from,
+            )
+        )
     if scheduled_to is not None:
-        conditions.append(Task.scheduled_on <= scheduled_to)
+        conditions.append(or_(Task.series_id.is_not(None), Task.scheduled_on <= scheduled_to))
     if untriaged is not None:
         conditions.append(Task.triaged_at.is_(None) if untriaged else Task.triaged_at.is_not(None))
     if completed is not False and not await plan_limits.is_pro(db, auth.user.id):
-        # 免费版只保留最近 7 天历史；进行中的任务始终可见。
+        # 免费版只保留最近 7 天历史；进行中的任务与活跃系列始终可见。
         conditions.append(
             or_(
+                Task.series_id.is_not(None),
                 Task.completed_at.is_(None),
                 Task.completed_at >= plan_limits.free_history_start(),
             )
@@ -1130,32 +1053,101 @@ async def list_tasks(
             Task.scheduled_time.asc().nulls_last(),
             Task.created_at,
         )
-        .limit(limit)
     )
-    items = list(result.scalars().all())
-    if len(items) >= limit:
-        # 列表被 limit 截断时，当天 Top 3 可能排在截断线之外被漏掉。
-        # 用同一组筛选条件单独把这天的 Top 3 补回来（最多 3 条），
-        # 让「今天的三件事」不会因为列表条数上限而消失。
-        timezone = await _user_timezone(db, auth.user.id)
+    candidates = list(result.scalars().all())
+    creator_ids = {task.app_user_id for task in candidates}
+    profiles = {
+        user_id: timezone
+        for user_id, timezone in (
+            await db.execute(
+                select(AppUserProfile.app_user_id, AppUserProfile.timezone).where(
+                    AppUserProfile.app_user_id.in_(creator_ids)
+                )
+            )
+        ).all()
+    }
+    prefs: dict[UUID, tuple[str, tuple[time, time] | None]] = {}
+    context_days: dict[UUID, date] = {}
+    for task in candidates:
+        if task.app_user_id not in prefs:
+            prefs[task.app_user_id] = await _user_reminder_prefs(db, task.app_user_id)
+        timezone = prefs[task.app_user_id][0]
         try:
-            zone = ZoneInfo(timezone)
+            zone = ZoneInfo(timezone or profiles.get(task.app_user_id) or "Asia/Shanghai")
         except (ZoneInfoNotFoundError, ValueError):
             zone = ZoneInfo("Asia/Shanghai")
-        today = datetime.now(UTC).astimezone(zone).date()
-        extra = await db.execute(
-            select(Task)
-            .where(
-                *conditions,
-                Task.today_group == "top3",
-                Task.top3_on == today,
-                Task.id.notin_([task.id for task in items]),
-            )
-            .order_by(Task.top3_position.asc().nulls_last(), Task.position)
-            .limit(3)
+        context_days[task.id] = on or datetime.now(UTC).astimezone(zone).date()
+    states = await recurrence.load_recurrence_states(db, [task.id for task in candidates])
+
+    def matches(task: Task) -> bool:
+        day = context_days[task.id]
+        rule = recurrence.rule_for_task(task)
+        task_states = states.get(task.id, {})
+        if rule is not None:
+            status = recurrence.state_status(task_states, day)
+            if (
+                not include_skipped
+                and status == "skipped"
+                and (
+                    completed is False
+                    or scheduled_on is not None
+                    or scheduled_from is not None
+                    or scheduled_to is not None
+                )
+            ):
+                return False
+            if completed is not None and (status == "done") != completed:
+                return False
+            if scheduled_on is not None and not recurrence.is_occurrence(rule, scheduled_on):
+                return False
+            if scheduled_from is not None or scheduled_to is not None:
+                lower = max(rule.start_on, scheduled_from or rule.start_on)
+                upper = min(scheduled_to or date.max, rule.last_on or date.max)
+                first = recurrence.next_occurrence(rule, lower, include_on=True)
+                if first is None or first > upper:
+                    return False
+            return True
+        if not include_skipped and task.skipped_at is not None:
+            return False
+        if scheduled_on is not None and not (
+            task.scheduled_on is not None
+            and task.scheduled_on <= scheduled_on
+            and (task.end_on is None or task.end_on >= scheduled_on)
+        ):
+            return False
+        if scheduled_from is not None:
+            last = task.end_on or task.scheduled_on
+            if last is None or last < scheduled_from:
+                return False
+        if scheduled_to is not None:
+            if task.scheduled_on is None or task.scheduled_on > scheduled_to:
+                return False
+        return True
+
+    items = [task for task in candidates if matches(task)]
+    today = context_days[items[0].id] if items and on is None else on
+    selected = items[:limit]
+    if len(items) >= limit and today is not None:
+        # 列表被 limit 截断时，当天 Top 3 可能排在截断线之外被漏掉。
+        extra = [
+            task
+            for task in items[limit:]
+            if task.today_group == "top3"
+            and task.top3_on == today
+            and task.id not in {item.id for item in selected}
+        ][:3]
+        selected.extend(extra)
+    return [
+        await _task_out(
+            db,
+            task,
+            user_id=auth.user.id,
+            on=context_days[task.id],
+            states=states.get(task.id, {}),
+            reminder_prefs=prefs[task.app_user_id],
         )
-        items.extend(extra.scalars().all())
-    return [await _task_out(db, task, user_id=auth.user.id) for task in items]
+        for task in selected
+    ]
 
 
 @router.put("/top3", response_model=Top3Out)
@@ -1177,15 +1169,27 @@ async def replace_top3(
             db, user_id, task.app_user_id, task.project_id
         ):
             raise sharing_service.forbidden("当前角色只能查看项目任务")
-        if task.completed_at is not None:
+        rule = recurrence.rule_for_task(task)
+        if rule is not None:
+            if not recurrence.is_occurrence(rule, payload.date):
+                raise _bad_request("该日期不是重复任务的计划日期")
+            states = await recurrence.load_recurrence_states(
+                db, [task.id], start=payload.date, end=payload.date
+            )
+            status = recurrence.state_status(states.get(task.id, {}), payload.date)
+            if status == "done":
+                raise _bad_request("已完成的任务不能加入 Top 3")
+            if status == "skipped":
+                raise _bad_request("已跳过的任务不能加入 Top 3")
+        elif task.completed_at is not None:
             raise _bad_request("已完成的任务不能加入 Top 3")
-        if task.skipped_at is not None:
+        elif task.skipped_at is not None:
             raise _bad_request("已跳过的任务不能加入 Top 3")
         tasks.append(task)
 
     for task in tasks:
-        # 未来任务 / 无日期任务被提前推进到目标日；逾期任务保持原日期不动。
-        if _advance_for_top3(task, payload.date):
+        # 重复任务的开始日期是系列锚点，Top3 只改变入选日期，不挪动锚点。
+        if recurrence.rule_for_task(task) is None and _advance_for_top3(task, payload.date):
             timezone, quiet_window = await _user_reminder_prefs(db, task.app_user_id)
             task.remind_at = compute_remind_at(
                 task.scheduled_on,
@@ -1211,7 +1215,7 @@ async def replace_top3(
     items: list[TaskOut] = []
     for task_id in ordered_ids:
         reloaded = await _reload_task(db, user_id, task_id)
-        items.append(await _task_out(db, reloaded, user_id=user_id))
+        items.append(await _task_out(db, reloaded, user_id=user_id, on=payload.date))
     return Top3Out(date=payload.date, items=items)
 
 
@@ -1227,9 +1231,7 @@ async def get_top3_annotations(
         return Top3AnnotationsOut(date=day, status="disabled")
     row = await top3_annotation_service.get_annotations(db, auth.user.id, day)
     if row is None:
-        background.add_task(
-            top3_annotation_service.prewarm_annotations, auth.user.id, day
-        )
+        background.add_task(top3_annotation_service.prewarm_annotations, auth.user.id, day)
         return Top3AnnotationsOut(date=day, status="pending")
     return Top3AnnotationsOut(
         date=row.day,
@@ -1306,9 +1308,10 @@ async def get_task(
     task_id: UUID,
     auth: Annotated[AppAuth, Depends(get_current_app_auth)],
     db: Annotated[AsyncSession, Depends(get_session)],
+    on: date | None = None,
 ) -> TaskOut:
     task = await _accessible_task(db, auth.user.id, task_id)
-    return await _task_out(db, task, user_id=auth.user.id)
+    return await _task_out(db, task, user_id=auth.user.id, on=on)
 
 
 @router.post("/tasks", response_model=TaskOut, status_code=status.HTTP_201_CREATED)
@@ -1384,11 +1387,21 @@ async def create_task(
         remind_at=remind_at,
         timezone=timezone,
         now=now,
+        repeat_rule=(
+            recurrence.RecurrenceRule.from_values(
+                kind=payload.repeat_kind,
+                start_on=payload.scheduled_on,
+                weekdays=weekdays,
+                end=repeat_end,
+                end_on=repeat_end_on,
+                count=repeat_count,
+            )
+            if payload.repeat_kind != "never"
+            else None
+        ),
     )
     if days:
-        await plan_limits.ensure_reminder_capacity(
-            db, auth.user.id, days=days, now=now
-        )
+        await plan_limits.ensure_reminder_capacity(db, auth.user.id, days=days, now=now)
     task = Task(
         app_user_id=auth.user.id,
         project_id=project_id,
@@ -1433,9 +1446,7 @@ async def create_task(
         await db.rollback()
         raise _bad_request("重复的任务请求") from exc
     if task.today_group == "top3" and task.scheduled_on is not None:
-        await _limit_legacy_top3(
-            db, user_id=auth.user.id, day=task.scheduled_on, keep=task
-        )
+        await _limit_legacy_top3(db, user_id=auth.user.id, day=task.scheduled_on, keep=task)
     if task.is_highlighted:
         await _clear_other_highlights(db, auth.user.id, task.scheduled_on, keep_id=task.id)
     await record_activity(
@@ -1547,14 +1558,47 @@ async def update_task(
         or repeat_end_on != task.repeat_end_on
         or repeat_count != task.repeat_count
     )
-    scope = data.pop("scope", "this")
-    future_scope = scope == "future" or recurrence_changed
+    data.pop("scope", "this")
 
     subtask_inputs = payload.subtasks if "subtasks" in data else None
     data.pop("subtasks", None)
     done = data.pop("done", None)
     triaged = data.pop("triaged", None)
     skipped = data.pop("skipped", None)
+
+    timezone, quiet_window = await _user_reminder_prefs(db, task.app_user_id)
+    try:
+        zone = ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("Asia/Shanghai")
+    creator_today = datetime.now(UTC).astimezone(zone).date()
+    context_on = data.pop("on", None) or creator_today
+    was_recurring = task.series_id is not None
+    current_series = task.series
+    if was_recurring and current_series is not None and current_series.deleted_at is not None:
+        current_series = None
+    rule = recurrence.rule_for_task(task)
+    previous_state = None
+    if rule is not None:
+        previous_states = await recurrence.load_recurrence_states(db, [task.id], end=context_on)
+        previous_state = recurrence.state_status(previous_states.get(task.id, {}), context_on)
+
+    if done is True and skipped is True:
+        raise _bad_request("完成和跳过不能同时设置")
+    if was_recurring and kind != "never" and (done is True or skipped is True):
+        if context_on > creator_today:
+            raise _bad_request("不能标记未来日期")
+        assert rule is not None
+        final_rule = recurrence.RecurrenceRule.from_values(
+            kind=kind,
+            start_on=final_on or rule.start_on,
+            weekdays=weekdays,
+            end=repeat_end,
+            end_on=repeat_end_on,
+            count=repeat_count,
+        )
+        if not recurrence.is_occurrence(final_rule, context_on):
+            raise _bad_request("该日期不是重复任务的计划日期")
 
     for field, value in data.items():
         if field in {"project_id", "section_id"}:
@@ -1574,9 +1618,7 @@ async def update_task(
     else:
         task.end_on = final_end
         task.daily_reminder_time = final_daily_time
-    # 提醒时刻属于任务创建者：项目成员代编辑时也要用创建者的时区与免打扰设置，
-    # 否则会和 process_due_reminders / recompute_user_reminders 的口径不一致。
-    timezone, quiet_window = await _user_reminder_prefs(db, task.app_user_id)
+    # 提醒时刻属于任务创建者：项目成员代编辑时也要用创建者的时区与免打扰设置。
     task.remind_at = compute_remind_at(
         task.scheduled_on,
         task.daily_reminder_time or task.scheduled_time,
@@ -1586,17 +1628,42 @@ async def update_task(
     )
 
     now = datetime.now(UTC)
-    if done is not None:
-        task.completed_at = now if done else None
-        if done:
-            task.skipped_at = None
-    if skipped is not None:
-        task.skipped_at = now if skipped else None
-        if skipped:
-            task.completed_at = None
+    final_state = previous_state
+    if was_recurring and kind != "never":
+        task.completed_at = None
+        task.skipped_at = None
+        if done is True or skipped is True:
+            final_state = "done" if done is True else "skipped"
+            await recurrence.upsert_recurrence_state(
+                db,
+                task,
+                local_date=context_on,
+                status=final_state,
+                marked_at=now,
+                timezone=timezone,
+            )
+        elif done is False or skipped is False:
+            final_state = None
+            await recurrence.delete_recurrence_state(db, task, local_date=context_on)
+    else:
+        if done is not None:
+            task.completed_at = now if done else None
+            if done:
+                task.skipped_at = None
+        if skipped is not None:
+            task.skipped_at = now if skipped else None
+            if skipped:
+                task.completed_at = None
+        final_state = (
+            "done"
+            if task.completed_at is not None
+            else "skipped"
+            if task.skipped_at is not None
+            else None
+        )
     if triaged is not None:
         task.triaged_at = now if triaged else None
-    if task.completed_at is None and task.skipped_at is None:
+    if final_state is None:
         days = _reminder_days(
             scheduled_on=task.scheduled_on,
             end_on=task.end_on,
@@ -1604,6 +1671,18 @@ async def update_task(
             remind_at=task.remind_at,
             timezone=timezone,
             now=now,
+            repeat_rule=(
+                recurrence.RecurrenceRule.from_values(
+                    kind=kind,
+                    start_on=final_on,
+                    weekdays=weekdays,
+                    end=repeat_end,
+                    end_on=repeat_end_on,
+                    count=repeat_count,
+                )
+                if kind != "never" and final_on is not None
+                else None
+            ),
         )
         if days:
             await plan_limits.ensure_reminder_capacity(
@@ -1616,55 +1695,75 @@ async def update_task(
     if task.is_highlighted:
         await _clear_other_highlights(db, task.app_user_id, task.scheduled_on, keep_id=task.id)
 
-    # 重复设置是系列级字段；只要进了重复分支，就必须同步模板并重算未完成的下一次。
-    current_series: TaskSeries | None = None
-    if task.series_id is not None:
-        current_series = await db.scalar(select(TaskSeries).where(TaskSeries.id == task.series_id))
-        if current_series is not None and current_series.deleted_at is not None:
-            current_series = None
-
+    # 重复设置是系列级字段；所有编辑都同步到唯一主记录，不再生成 / 删除 occurrence。
     if kind == "never":
-        if current_series is not None:
-            await _remove_pending_occurrences(db, current_series)
-            current_series.deleted_at = now
+        if was_recurring:
+            if "done" not in payload.model_fields_set and "skipped" not in payload.model_fields_set:
+                if previous_state == "done":
+                    task.completed_at = (
+                        await recurrence.load_recurrence_states(db, [task.id], end=context_on)
+                    )[task.id][context_on].marked_at
+                elif previous_state == "skipped":
+                    task.skipped_at = (
+                        await recurrence.load_recurrence_states(db, [task.id], end=context_on)
+                    )[task.id][context_on].marked_at
+            if "scheduled_on" not in payload.model_fields_set:
+                task.scheduled_on = context_on
+            if current_series is not None:
+                current_series.deleted_at = now
         task.series_id = None
         task.occurrence_on = None
         task.occurrence_index = None
-    elif current_series is None:
-        series = _series_from_task(
-            task,
-            timezone=await _user_timezone(db, task.app_user_id),
+        task.remind_at = compute_remind_at(
+            task.scheduled_on,
+            task.scheduled_time,
+            task.reminder,
+            timezone,
+            quiet_window,
         )
-        series.start_on = final_on or date.today()
+    elif current_series is None:
+        # 普通任务转重复：保留原整体完成历史为开始日的按日状态。
+        if task.completed_at is not None or task.skipped_at is not None:
+            await recurrence.upsert_recurrence_state(
+                db,
+                task,
+                local_date=final_on or creator_today,
+                status="done" if task.completed_at is not None else "skipped",
+                marked_at=task.completed_at or task.skipped_at,
+                timezone=timezone,
+            )
+        task.completed_at = None
+        task.skipped_at = None
+        series = _series_from_task(task, timezone=timezone)
+        series.start_on = final_on or creator_today
         db.add(series)
         await db.flush()
         task.series_id = series.id
-        task.occurrence_on = final_on
+        task.occurrence_on = series.start_on
         task.occurrence_index = 1
         current_series = series
-    elif future_scope:
+    else:
+        series_anchor = (
+            max(context_on, rule.start_on)
+            if recurrence_changed and was_recurring and rule is not None
+            else final_on
+        )
         _sync_series_from_task(
             current_series,
             task,
-            start_on=final_on if recurrence_changed else None,
+            start_on=(
+                series_anchor
+                if recurrence_changed or "scheduled_on" in payload.model_fields_set
+                else None
+            ),
         )
-        await db.flush()
-        await _regenerate_pending_occurrence(db, current_series, now=now, keep_id=task.id)
-    elif task.occurrence_on is None or task.occurrence_index is None:
-        task.occurrence_on = final_on or date.today()
+        current_series.timezone = timezone
+        task.scheduled_on = current_series.start_on
+        task.occurrence_on = current_series.start_on
         task.occurrence_index = 1
-
-    if current_series is not None and (
-        task.completed_at is not None or task.skipped_at is not None
-    ):
-        latest_index = await db.scalar(
-            select(func.max(Task.occurrence_index)).where(
-                Task.series_id == current_series.id,
-                Task.deleted_at.is_(None),
-            )
-        )
-        if latest_index == task.occurrence_index:
-            await _ensure_next_occurrence(db, task, now=now)
+        task.completed_at = None
+        task.skipped_at = None
+        task.remind_at = None
 
     if subtask_inputs is not None:
         existing = {item.id: item for item in task.subtasks}
@@ -1693,15 +1792,29 @@ async def update_task(
             if subtask_id not in seen:
                 await db.delete(orphan)
 
-    if task.completed_at is not None and not before_kind["completed"]:
+    before_state = (
+        "done" if before_kind["completed"] else "skipped" if before_kind["skipped"] else None
+    )
+    if not was_recurring or kind == "never":
+        before_state = (
+            "done" if before_kind["completed"] else "skipped" if before_kind["skipped"] else None
+        )
+        final_state = (
+            "done"
+            if task.completed_at is not None
+            else "skipped"
+            if task.skipped_at is not None
+            else None
+        )
+    if final_state == "done" and before_state != "done":
         await record_activity(
             db, task_id=task.id, actor=auth.user, kind="completed", summary="完成了任务"
         )
-    elif task.completed_at is None and before_kind["completed"]:
+    elif final_state is None and before_state == "done":
         await record_activity(
             db, task_id=task.id, actor=auth.user, kind="reopened", summary="重新打开了任务"
         )
-    if task.skipped_at is not None and not before_kind["skipped"]:
+    if final_state == "skipped" and before_state != "skipped":
         await record_activity(
             db, task_id=task.id, actor=auth.user, kind="skipped", summary="跳过了本次任务"
         )
@@ -1755,16 +1868,19 @@ async def update_task(
         legacy_top3_day = task.top3_on
     if legacy_top3_day is not None:
         await db.flush()
-        await _limit_legacy_top3(
-            db, user_id=auth.user.id, day=legacy_top3_day, keep=task
-        )
+        await _limit_legacy_top3(db, user_id=auth.user.id, day=legacy_top3_day, keep=task)
 
     await db.commit()
     await search_events.task_changed(task.id, series_ids={previous_series_id, task.series_id})
     if task.assignee_user_id is not None and task.assignee_user_id != previous_assignee:
         await _notify_task_assignment(db, actor=auth.user, task=task)
     user_id = auth.user.id
-    return await _task_out(db, await _reload_task(db, user_id, task.id), user_id=user_id)
+    return await _task_out(
+        db,
+        await _reload_task(db, user_id, task.id),
+        user_id=user_id,
+        on=context_on,
+    )
 
 
 @router.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1780,44 +1896,25 @@ async def delete_task(
     ):
         raise sharing_service.forbidden("当前角色只能查看项目任务")
     now = datetime.now(UTC)
-    series = None
-    latest_index = None
     if task.series_id is not None:
         series = await db.scalar(
             select(TaskSeries).where(
                 TaskSeries.id == task.series_id,
                 TaskSeries.app_user_id == task.app_user_id,
-                TaskSeries.deleted_at.is_(None),
             )
         )
         if series is not None:
-            latest_index = await db.scalar(
-                select(func.max(Task.occurrence_index)).where(
-                    Task.series_id == series.id,
-                    Task.deleted_at.is_(None),
-                )
+            # 一个系列只有一条活跃主记录；删除系列不删除状态与旧 occurrence 物理行。
+            await db.execute(
+                update(Task)
+                .where(Task.series_id == series.id, Task.deleted_at.is_(None))
+                .values(deleted_at=now)
             )
-
-    if scope == "future" and series is not None:
-        await db.execute(
-            update(Task)
-            .where(
-                Task.series_id == series.id,
-                Task.occurrence_index >= (task.occurrence_index or 1),
-                Task.deleted_at.is_(None),
-            )
-            .values(deleted_at=now)
-        )
-        series.deleted_at = now
+            series.deleted_at = now
+        else:
+            task.deleted_at = now
     else:
         task.deleted_at = now
-        if (
-            series is not None
-            and latest_index == task.occurrence_index
-            and task.completed_at is None
-            and task.skipped_at is None
-        ):
-            await _ensure_next_occurrence(db, task, now=now)
 
     await db.commit()
     await search_events.task_changed(task.id, series_ids={task.series_id})

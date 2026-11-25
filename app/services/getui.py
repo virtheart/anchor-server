@@ -1,7 +1,7 @@
-"""个推 REST v2 客户端：取 token、按 CID 批量下发通知。
+"""个推 REST v2 客户端：创建消息任务并按 CID 分批下发通知。
 
 token 缓存在 Redis（个推默认 24 小时有效），过期或服务端返回 10001 时
-自动重新鉴权并重试一次。调用方只关心「多少 CID 被受理」。
+自动重新鉴权并重试一次。
 """
 
 from __future__ import annotations
@@ -10,9 +10,9 @@ import hashlib
 import json
 import logging
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
-from uuid import uuid4
 
 import httpx
 from redis.exceptions import RedisError
@@ -26,6 +26,15 @@ GETUI_BASE_URL = "https://restapi.getui.com/v2"
 TOKEN_CACHE_PREFIX = "getui:token:"
 CID_BATCH_SIZE = 200
 TOKEN_INVALID_CODE = 10001
+SUCCESS_STATUSES = {"successed_online", "successed_offline"}
+COLLABORATION_KINDS = {
+    "task_assigned",
+    "comment_added",
+    "project_invitation",
+    "member_removed",
+    "invitation_accepted",
+    "invitation_declined",
+}
 
 
 class GetuiError(RuntimeError):
@@ -43,7 +52,7 @@ class GetuiSendResult:
 
 def _sign(app_key: str, timestamp: str, master_secret: str) -> str:
     return hashlib.sha256(
-        f"{app_key}{timestamp}{master_secret}".encode("utf-8")
+        f"{app_key}{timestamp}{master_secret}".encode()
     ).hexdigest()
 
 
@@ -121,6 +130,10 @@ def build_push_payload(
     body: str,
     data: dict[str, Any],
     xiaomi_channel_id: str | None = None,
+    oppo_channel_id: str | None = None,
+    oppo_category: str | None = None,
+    oppo_notify_level: int | None = None,
+    vivo_category: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """返回 (push_message, push_channel)。
 
@@ -141,9 +154,23 @@ def build_push_payload(
         "body": body,
         "click_type": "startapp",
     }
-    android: dict[str, Any] = {"ups": {"notification": vendor_notification}}
+    options: dict[str, Any] = {}
     if xiaomi_channel_id:
-        android["ups"]["options"] = {"XM": {"/extra.channel_id": xiaomi_channel_id}}
+        options["XM"] = {"/extra.channel_id": xiaomi_channel_id}
+    oppo_options: dict[str, Any] = {}
+    if oppo_channel_id:
+        oppo_options["/channel_id"] = oppo_channel_id
+    if oppo_category:
+        oppo_options["/category"] = oppo_category
+        if oppo_notify_level is not None:
+            oppo_options["/notify_level"] = oppo_notify_level
+    if oppo_options:
+        options["OP"] = oppo_options
+    if vivo_category:
+        options["VV"] = {"/category": vivo_category}
+    android: dict[str, Any] = {"ups": {"notification": vendor_notification}}
+    if options:
+        android["ups"]["options"] = options
     push_channel: dict[str, Any] = {
         "android": android,
         "ios": {
@@ -160,24 +187,22 @@ def build_push_payload(
     return push_message, push_channel
 
 
-def _parse_batch_result(payload: dict[str, Any], request_ids: list[str]) -> tuple[int, int, dict]:
+def _parse_cid_result(
+    payload: dict[str, Any],
+    *,
+    task_id: str,
+    cids: list[str],
+) -> tuple[int, int, dict[str, Any]]:
     data = payload.get("data")
-    detail: dict[str, Any] = {}
-    accepted = 0
-    failed = 0
-    for request_id in request_ids:
-        item = data.get(request_id) if isinstance(data, dict) else None
-        if isinstance(item, dict):
-            detail[request_id] = item
-            if item.get("code") == 0:
-                accepted += 1
-            else:
-                failed += 1
-        else:
-            detail[request_id] = {"code": payload.get("code"), "msg": payload.get("msg")}
-    if not request_ids:
-        return 0, 0, detail
-    return accepted, failed, detail
+    task_data = data.get(task_id) if isinstance(data, dict) else None
+    if not isinstance(task_data, dict):
+        return 0, len(cids), {"code": payload.get("code"), "msg": payload.get("msg")}
+    statuses = {cid: task_data.get(cid) for cid in cids}
+    accepted = sum(
+        isinstance(status, str) and status in SUCCESS_STATUSES
+        for status in statuses.values()
+    )
+    return accepted, len(cids) - accepted, statuses
 
 
 async def send_notification(
@@ -195,43 +220,78 @@ async def send_notification(
     if not unique_cids:
         return GetuiSendResult(code=0, message="没有可推送的 CID")
 
+    notification_kind = str(data.get("kind") or data.get("type") or "")
+    collaboration = notification_kind in COLLABORATION_KINDS
+    xiaomi_channel_id = settings.xiaomi_channel_id
+    if collaboration and settings.xiaomi_collaboration_channel_id:
+        xiaomi_channel_id = settings.xiaomi_collaboration_channel_id
     push_message, push_channel = build_push_payload(
         title=title,
         body=body,
         data=data,
-        xiaomi_channel_id=settings.xiaomi_channel_id,
+        xiaomi_channel_id=xiaomi_channel_id,
+        oppo_channel_id=settings.oppo_channel_id,
+        oppo_category=settings.oppo_category,
+        oppo_notify_level=settings.oppo_notify_level,
+        vivo_category=settings.vivo_category,
     )
+    message_body = {
+        "settings": {"ttl": ttl_seconds * 1000},
+        "push_message": push_message,
+        "push_channel": push_channel,
+    }
 
     accepted_total = 0
     failed_total = 0
     messages: list[str] = []
     detail: dict[str, Any] = {}
-
-    async def _send_chunk(chunk: list[str], token: str) -> dict[str, Any]:
-        request_id = uuid4().hex
-        result = await _request(
-            settings,
-            "POST",
-            "/push/single/batch/cid",
-            token=token,
-            body={
-                "is_async": True,
-                "msg_list": [
-                    {
-                        "request_id": request_id,
-                        "audience": {"cid": chunk},
-                        "settings": {"ttl": ttl_seconds * 1000},
-                        "push_message": push_message,
-                        "push_channel": push_channel,
-                    }
-                ],
-            },
-        )
-        detail.update(_parse_batch_result(result, [request_id])[2])
-        return result
+    failed_statuses: Counter[str] = Counter()
 
     token = await get_token(settings)
-    for index in range(0, len(unique_cids), CID_BATCH_SIZE):
+    task_result = await _request(
+        settings,
+        "POST",
+        "/push/list/message",
+        token=token,
+        body=message_body,
+    )
+    if task_result.get("code") == TOKEN_INVALID_CODE:
+        token = await get_token(settings, refresh=True)
+        task_result = await _request(
+            settings,
+            "POST",
+            "/push/list/message",
+            token=token,
+            body=message_body,
+        )
+    task_data = task_result.get("data")
+    task_id = task_data.get("taskid") if isinstance(task_data, dict) else None
+    if task_result.get("code") != 0 or not isinstance(task_id, str) or not task_id:
+        message = str(task_result.get("msg") or f"code={task_result.get('code')}")
+        if task_result.get("code") == 0:
+            message = "个推创建消息任务未返回 taskid"
+        return GetuiSendResult(
+            code=-1,
+            message=message,
+            failed=len(unique_cids),
+            detail={"create_message": task_result},
+        )
+
+    async def _send_chunk(target_cids: list[str], active_token: str) -> dict[str, Any]:
+        return await _request(
+            settings,
+            "POST",
+            "/push/list/cid",
+            token=active_token,
+            body={
+                "audience": {"cid": target_cids},
+                "taskid": task_id,
+                "is_async": False,
+            },
+        )
+
+    detail["task_id"] = task_id
+    for chunk_index, index in enumerate(range(0, len(unique_cids), CID_BATCH_SIZE), start=1):
         chunk = unique_cids[index : index + CID_BATCH_SIZE]
         result = await _send_chunk(chunk, token)
         if result.get("code") == TOKEN_INVALID_CODE:
@@ -239,14 +299,32 @@ async def send_notification(
             result = await _send_chunk(chunk, token)
         code = result.get("code")
         if code == 0:
-            accepted_total += len(chunk)
+            accepted, failed, statuses = _parse_cid_result(
+                result,
+                task_id=task_id,
+                cids=chunk,
+            )
+            accepted_total += accepted
+            failed_total += failed
+            failed_statuses.update(
+                str(status or "unknown")
+                for status in statuses.values()
+                if not isinstance(status, str) or status not in SUCCESS_STATUSES
+            )
+            detail[f"chunk_{chunk_index}"] = statuses
         else:
             failed_total += len(chunk)
-            messages.append(str(result.get("msg") or f"code={code}"))
+            message = str(result.get("msg") or f"code={code}")
+            messages.append(message)
+            detail[f"chunk_{chunk_index}"] = {"code": code, "msg": message}
 
+    if failed_statuses:
+        messages.append(
+            "、".join(f"{status}: {count}" for status, count in failed_statuses.items())
+        )
     return GetuiSendResult(
         code=0 if failed_total == 0 else -1,
-        message="; ".join(messages) or "ok",
+        message="; ".join(dict.fromkeys(messages)) or "ok",
         accepted=accepted_total,
         failed=failed_total,
         detail=detail,

@@ -1,8 +1,7 @@
 """Insights 的统计口径与聚合。
 
-所有数字都来自 `tasks.completed_at`：完成时刻由 App 标记完成时落库，
-重新打开会清空，因此这里不需要额外的统计表。周、日、时段的划分都按
-用户的 IANA 时区（`app_user_profiles.timezone`）换算，跨夏令时不会偏移。
+普通任务按 completed_at 归属完成时刻；重复任务按 occurrence 的 local_date 归属完成日，
+marked_at 仅保留实际操作时刻（用于近期排序和峰值时段）。统计实时聚合，不落汇总表。
 """
 
 from dataclasses import dataclass
@@ -14,7 +13,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.app_user import AppUserProfile
-from app.models.task import Project, Task
+from app.models.task import Project, Task, TaskRecurrenceState
+from app.services import task_recurrence as recurrence
 from app.services.reminders import FALLBACK_TIMEZONE
 
 WEEK_HEAT_SLOTS = 8  # 每天 8 个三小时时段
@@ -37,6 +37,7 @@ class Completion:
     project_name: str | None
     project_color: str | None
     completed_at: datetime
+    local_date: date
 
 
 def month_start(day: date) -> date:
@@ -96,6 +97,32 @@ async def load_completions(
                 project_name=project.name if project else None,
                 project_color=project.color if project else None,
                 completed_at=task.completed_at.astimezone(zone),
+                local_date=task.completed_at.astimezone(zone).date(),
+            )
+        )
+    recurring_result = await db.execute(
+        select(TaskRecurrenceState, Task)
+        .join(Task, Task.id == TaskRecurrenceState.task_id)
+        .where(
+            Task.app_user_id == user_id,
+            Task.deleted_at.is_(None),
+            TaskRecurrenceState.status == "done",
+            TaskRecurrenceState.local_date >= start,
+            TaskRecurrenceState.local_date < end,
+        )
+    )
+    for state, task in recurring_result.all():
+        project: Project | None = task.project
+        items.append(
+            Completion(
+                id=state.id,
+                title=task.title,
+                priority=task.priority,
+                project_id=task.project_id,
+                project_name=project.name if project else None,
+                project_color=project.color if project else None,
+                completed_at=state.marked_at.astimezone(zone),
+                local_date=state.local_date,
             )
         )
     return items
@@ -117,7 +144,7 @@ async def load_top3_records(
     已完成的 Top 3 记录保留在组里，所以这里能判断「当天选的就是不是都做完了」。
     """
     result = await db.execute(
-        select(Task.top3_on, Task.completed_at).where(
+        select(Task.id, Task.top3_on, Task.completed_at).where(
             Task.app_user_id == user_id,
             Task.deleted_at.is_(None),
             Task.today_group == "top3",
@@ -127,8 +154,15 @@ async def load_top3_records(
         )
     )
     records: dict[date, list[bool]] = {}
-    for day, completed_at in result.all():
-        records.setdefault(day, []).append(completed_at is not None)
+    rows = result.all()
+    states = await recurrence.load_recurrence_states(
+        db, [task_id for task_id, _, _ in rows], start=start, end=end - timedelta(days=1)
+    )
+    for task_id, day, completed_at in rows:
+        status = recurrence.state_status(states.get(task_id, {}), day)
+        records.setdefault(day, []).append(
+            status == "done" if status is not None else completed_at is not None
+        )
     return records
 
 
@@ -166,7 +200,7 @@ def summarize_week(
 ) -> dict:
     days = _empty_days()
     for item in completions:
-        offset = (item.completed_at.date() - week_start).days
+        offset = (item.local_date - week_start).days
         if 0 <= offset < 7:
             days[offset] += 1
     total = sum(days)
@@ -229,12 +263,10 @@ async def weekly_overview(
     monday = current_week_start(today)
     oldest = monday - timedelta(days=7 * count)
     completions = await load_completions(db, user_id, oldest, monday + timedelta(days=7), zone)
-    top3_records = await load_top3_records(
-        db, user_id, oldest, monday + timedelta(days=7)
-    )
+    top3_records = await load_top3_records(db, user_id, oldest, monday + timedelta(days=7))
     by_week: dict[date, list[Completion]] = {}
     for item in completions:
-        by_week.setdefault(current_week_start(item.completed_at.date()), []).append(item)
+        by_week.setdefault(current_week_start(item.local_date), []).append(item)
 
     weeks: list[dict] = []
     for offset in range(count):
@@ -247,7 +279,7 @@ async def weekly_overview(
         )
         previous = by_week.get(week_start - timedelta(days=7), [])
         summary["previous_tasks_done"] = len(previous)
-        summary["previous_active_days"] = len({item.completed_at.date() for item in previous})
+        summary["previous_active_days"] = len({item.local_date for item in previous})
         weeks.append(summary)
     return str(zone), weeks
 
@@ -260,7 +292,7 @@ def _heat(
 ) -> list[list[int]]:
     heat = [[0] * WEEK_HEAT_SLOTS for _ in range(WEEKDAY_HEAT_ROWS)]
     for item in completions:
-        day = item.completed_at.date()
+        day = item.local_date
         if not (start <= day < end):
             continue
         weekday = day.weekday()
@@ -287,12 +319,12 @@ async def trends_overview(
         completions = await load_completions(db, user_id, previous_start, range_end, zone)
         counts = {start: 0 for start in starts}
         for item in completions:
-            week = current_week_start(item.completed_at.date())
+            week = current_week_start(item.local_date)
             if week in counts:
                 counts[week] += 1
         current_total = sum(counts.values())
         previous_total = sum(
-            1 for item in completions if previous_start <= item.completed_at.date() < range_start
+            1 for item in completions if previous_start <= item.local_date < range_start
         )
         periods[key] = {
             "average": int(current_total / weeks + 0.5),
@@ -308,12 +340,12 @@ async def trends_overview(
     starts = [shift_month(year_start, i) for i in range(YEAR_MONTHS)]
     counts = {start: 0 for start in starts}
     for item in completions:
-        start = month_start(item.completed_at.date())
+        start = month_start(item.local_date)
         if start in counts:
             counts[start] += 1
     current_total = sum(counts.values())
     previous_total = sum(
-        1 for item in completions if previous_year_start <= item.completed_at.date() < year_start
+        1 for item in completions if previous_year_start <= item.local_date < year_start
     )
     span_days = (year_end - year_start).days
     periods["year"] = {

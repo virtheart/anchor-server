@@ -107,9 +107,7 @@ async def _create_task(
     return response.json()
 
 
-async def test_project_and_task_crud(
-    client: httpx.AsyncClient, user: TaskTestUser
-) -> None:
+async def test_project_and_task_crud(client: httpx.AsyncClient, user: TaskTestUser) -> None:
     project = await _create_project(client, user.headers)
     assert project["task_count"] == 0
     assert project["done_count"] == 0
@@ -240,9 +238,7 @@ async def test_list_tasks_keeps_today_top3_when_truncated(
     )
     assert put.status_code == 200, put.text
 
-    listed = await client.get(
-        "/api/app/tasks", headers=user.headers, params={"limit": 1}
-    )
+    listed = await client.get("/api/app/tasks", headers=user.headers, params={"limit": 1})
     assert listed.status_code == 200, listed.text
     assert [item["id"] for item in listed.json()] == [first["id"], cut["id"]]
 
@@ -302,9 +298,7 @@ async def test_subtasks_are_replaced_atomically(
     assert foreign.status_code == 422
 
 
-async def test_task_validation(
-    client: httpx.AsyncClient, user: TaskTestUser
-) -> None:
+async def test_task_validation(client: httpx.AsyncClient, user: TaskTestUser) -> None:
     time_without_date = await client.post(
         "/api/app/tasks",
         headers=user.headers,
@@ -357,6 +351,25 @@ async def test_task_validation(
     assert repeat.json()["repeat_count"] == 6
     assert repeat.json()["repeat_end_on"] is None
 
+    no_start = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={"title": "No start", "repeat_kind": "daily"},
+    )
+    assert no_start.status_code == 422
+    invalid_end = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "Bad end",
+            "scheduled_on": "2026-02-02",
+            "repeat_kind": "daily",
+            "repeat_end": "on_date",
+            "repeat_end_on": "2026-02-01",
+        },
+    )
+    assert invalid_end.status_code == 422
+
 
 async def test_ownership_isolation(
     client: httpx.AsyncClient, user: TaskTestUser, other_user: TaskTestUser
@@ -406,13 +419,9 @@ async def test_project_delete_soft_deletes_its_tasks(
     counts = await client.get("/api/app/projects", headers=user.headers)
     assert counts.json()["items"][0]["task_count"] == 2
 
-    deleted = await client.delete(
-        f"/api/app/projects/{project['id']}", headers=user.headers
-    )
+    deleted = await client.delete(f"/api/app/projects/{project['id']}", headers=user.headers)
     assert deleted.status_code == 204
-    assert (await client.get("/api/app/projects", headers=user.headers)).json()[
-        "items"
-    ] == []
+    assert (await client.get("/api/app/projects", headers=user.headers)).json()["items"] == []
     assert (await client.get("/api/app/tasks", headers=user.headers)).json() == []
 
 
@@ -483,9 +492,7 @@ async def test_list_tasks_by_scheduled_date_range(
     assert first["id"] not in {item["id"] for item in tasks}
     assert fourth["id"] not in {item["id"] for item in tasks}
 
-    from_only = await _list_tasks(
-        client, user.headers, scheduled_from="2026-03-04"
-    )
+    from_only = await _list_tasks(client, user.headers, scheduled_from="2026-03-04")
     assert {item["id"] for item in from_only} == {third["id"], fourth["id"]}
 
     to_only = await _list_tasks(client, user.headers, scheduled_to="2026-03-02")
@@ -522,7 +529,7 @@ async def test_list_tasks_range_combines_completed_and_skipped_filters(
     await client.patch(
         f"/api/app/tasks/{skipped_task['id']}",
         headers=user.headers,
-        json={"skipped": True},
+        json={"skipped": True, "on": "2026-04-08"},
     )
 
     open_tasks = await _list_tasks(
@@ -531,6 +538,7 @@ async def test_list_tasks_range_combines_completed_and_skipped_filters(
         scheduled_from="2026-04-06",
         scheduled_to="2026-04-08",
         completed="false",
+        on="2026-04-08",
     )
     assert {item["id"] for item in open_tasks} == {open_task["id"]}
 
@@ -582,7 +590,7 @@ async def test_list_tasks_range_respects_limit(
     assert invalid.status_code == 422
 
 
-async def test_recurring_daily_generates_next_until_count(
+async def test_recurring_daily_keeps_one_task_and_records_each_day(
     client: httpx.AsyncClient, user: TaskTestUser
 ) -> None:
     start = date(2026, 1, 5)
@@ -594,43 +602,72 @@ async def test_recurring_daily_generates_next_until_count(
         repeat_end="after_count",
         repeat_count=3,
     )
+    task_id = first["id"]
     assert first["series_id"] is not None
-    assert first["occurrence_index"] == 1
-    assert first["occurrence_on"] == start.isoformat()
-    assert first["skipped"] is False
 
-    done = await client.patch(
-        f"/api/app/tasks/{first['id']}", headers=user.headers, json={"done": True}
+    second_day = await client.get(
+        f"/api/app/tasks/{task_id}", headers=user.headers, params={"on": "2026-01-06"}
     )
-    assert done.status_code == 200, done.text
+    assert second_day.status_code == 200, second_day.text
+    body = second_day.json()
+    assert body["id"] == task_id
+    assert body["series_start_on"] == start.isoformat()
+    assert body["occurrence_index"] == 2
+    assert body["occurrence_on"] == "2026-01-06"
+    assert body["missed_on"] == "2026-01-05"
+    assert body["done"] is False
+
+    yesterday = await client.patch(
+        f"/api/app/tasks/{task_id}",
+        headers=user.headers,
+        json={"done": True, "on": "2026-01-05"},
+    )
+    assert yesterday.status_code == 200, yesterday.text
+    assert yesterday.json()["done"] is True
+
+    today = await client.get(
+        f"/api/app/tasks/{task_id}", headers=user.headers, params={"on": "2026-01-06"}
+    )
+    assert today.json()["done"] is False
+    assert today.json()["missed_on"] is None
+
+    completed = await client.patch(
+        f"/api/app/tasks/{task_id}",
+        headers=user.headers,
+        json={"done": True, "on": "2026-01-06"},
+    )
+    assert completed.status_code == 200, completed.text
+    repeated = await client.patch(
+        f"/api/app/tasks/{task_id}",
+        headers=user.headers,
+        json={"done": True, "on": "2026-01-06"},
+    )
+    assert repeated.status_code == 200, repeated.text
+    states = repeated.json()["recurrence_states"]
+    assert len(states) == 2
+    assert {item["local_date"] for item in states} == {"2026-01-05", "2026-01-06"}
+
+    third_day = await client.get(
+        f"/api/app/tasks/{task_id}", headers=user.headers, params={"on": "2026-01-07"}
+    )
+    assert third_day.json()["occurrence_index"] == 3
+    assert third_day.json()["done"] is False
+    await client.patch(
+        f"/api/app/tasks/{task_id}",
+        headers=user.headers,
+        json={"done": True, "on": "2026-01-07"},
+    )
+
+    ended = await client.get(
+        f"/api/app/tasks/{task_id}", headers=user.headers, params={"on": "2026-01-08"}
+    )
+    assert ended.json()["occurrence_index"] is None
+    assert ended.json()["done"] is False
     tasks = await _list_tasks(client, user.headers)
-    assert len(tasks) == 2
-    second = next(item for item in tasks if item["occurrence_index"] == 2)
-    assert second["series_id"] == first["series_id"]
-    assert second["scheduled_on"] == (start + timedelta(days=1)).isoformat()
-    assert second["done"] is False
-
-    # 重复提交完成不会重复生成下一条。
-    await client.patch(
-        f"/api/app/tasks/{first['id']}", headers=user.headers, json={"done": True}
-    )
-    assert len(await _list_tasks(client, user.headers)) == 2
-
-    await client.patch(
-        f"/api/app/tasks/{second['id']}", headers=user.headers, json={"done": True}
-    )
-    tasks = await _list_tasks(client, user.headers)
-    assert len(tasks) == 3
-    third = next(item for item in tasks if item["occurrence_index"] == 3)
-    assert third["scheduled_on"] == (start + timedelta(days=2)).isoformat()
-
-    await client.patch(
-        f"/api/app/tasks/{third['id']}", headers=user.headers, json={"done": True}
-    )
-    assert len(await _list_tasks(client, user.headers)) == 3
+    assert [item["id"] for item in tasks] == [task_id]
 
 
-async def test_recurring_skip_closes_occurrence_and_generates_next(
+async def test_recurring_skip_is_per_day_and_keeps_future_occurrences(
     client: httpx.AsyncClient, user: TaskTestUser
 ) -> None:
     start = date(2026, 2, 2)
@@ -640,30 +677,35 @@ async def test_recurring_skip_closes_occurrence_and_generates_next(
         scheduled_on=start.isoformat(),
         repeat_kind="daily",
     )
-
     skipped = await client.patch(
         f"/api/app/tasks/{first['id']}",
         headers=user.headers,
-        json={"skipped": True},
+        json={"skipped": True, "on": start.isoformat()},
     )
     assert skipped.status_code == 200, skipped.text
-    body = skipped.json()
-    assert body["skipped"] is True
-    assert body["done"] is False
-    assert body["completed_at"] is None
+    assert skipped.json()["skipped"] is True
+    assert skipped.json()["done"] is False
 
-    current = await client.get(f"/api/app/tasks/{first['id']}", headers=user.headers)
-    assert current.status_code == 200
+    current = await client.get(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        params={"on": start.isoformat()},
+    )
     assert current.json()["skipped"] is True
-
-    # 默认列表不显示 skipped，只保留下一次 occurrence。
     tasks = await _list_tasks(client, user.headers)
-    assert len(tasks) == 1
-    assert tasks[0]["occurrence_index"] == 2
-    assert tasks[0]["scheduled_on"] == (start + timedelta(days=1)).isoformat()
+    assert [item["id"] for item in tasks] == [first["id"]]
+
+    tomorrow = await client.get(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        params={"on": "2026-02-03"},
+    )
+    assert tomorrow.json()["skipped"] is False
+    assert tomorrow.json()["done"] is False
+    assert tomorrow.json()["occurrence_index"] == 2
 
 
-async def test_recurrence_rules_and_end_conditions(
+async def test_recurrence_rules_use_virtual_occurrence_dates(
     client: httpx.AsyncClient, user: TaskTestUser
 ) -> None:
     friday = date(2026, 1, 9)
@@ -674,11 +716,13 @@ async def test_recurrence_rules_and_end_conditions(
         repeat_kind="custom",
         repeat_weekdays=[1],
     )
-    await client.patch(
-        f"/api/app/tasks/{custom['id']}", headers=user.headers, json={"done": True}
+    custom_next = await client.get(
+        f"/api/app/tasks/{custom['id']}",
+        headers=user.headers,
+        params={"on": "2026-01-12"},
     )
-    tasks = await _list_tasks(client, user.headers)
-    assert tasks[1]["scheduled_on"] == date(2026, 1, 12).isoformat()
+    assert custom_next.json()["occurrence_index"] == 2
+    assert custom_next.json()["occurrence_on"] == "2026-01-12"
 
     weekdays = await _create_task(
         client,
@@ -686,16 +730,12 @@ async def test_recurrence_rules_and_end_conditions(
         scheduled_on=friday.isoformat(),
         repeat_kind="weekdays",
     )
-    await client.patch(
-        f"/api/app/tasks/{weekdays['id']}", headers=user.headers, json={"done": True}
+    weekday_next = await client.get(
+        f"/api/app/tasks/{weekdays['id']}",
+        headers=user.headers,
+        params={"on": "2026-01-12"},
     )
-    tasks = await _list_tasks(client, user.headers)
-    next_weekday = next(
-        item
-        for item in tasks
-        if item["series_id"] == weekdays["series_id"] and item["occurrence_index"] == 2
-    )
-    assert next_weekday["scheduled_on"] == date(2026, 1, 12).isoformat()
+    assert weekday_next.json()["occurrence_index"] == 2
 
     weekly = await _create_task(
         client,
@@ -703,73 +743,76 @@ async def test_recurrence_rules_and_end_conditions(
         scheduled_on=friday.isoformat(),
         repeat_kind="weekly",
     )
-    await client.patch(
-        f"/api/app/tasks/{weekly['id']}", headers=user.headers, json={"done": True}
+    weekly_next = await client.get(
+        f"/api/app/tasks/{weekly['id']}",
+        headers=user.headers,
+        params={"on": "2026-01-16"},
     )
-    tasks = await _list_tasks(client, user.headers)
-    next_week = next(
-        item
-        for item in tasks
-        if item["series_id"] == weekly["series_id"] and item["occurrence_index"] == 2
-    )
-    assert next_week["scheduled_on"] == date(2026, 1, 16).isoformat()
+    assert weekly_next.json()["occurrence_index"] == 2
 
     monthly = await _create_task(
         client,
         user.headers,
-        scheduled_on=date(2026, 1, 31).isoformat(),
+        scheduled_on="2026-01-31",
         repeat_kind="monthly",
     )
-    await client.patch(
-        f"/api/app/tasks/{monthly['id']}", headers=user.headers, json={"done": True}
+    missing_february = await client.get(
+        f"/api/app/tasks/{monthly['id']}",
+        headers=user.headers,
+        params={"on": "2026-02-28"},
     )
-    tasks = await _list_tasks(client, user.headers)
-    next_month = next(
-        item
-        for item in tasks
-        if item["series_id"] == monthly["series_id"] and item["occurrence_index"] == 2
+    assert missing_february.json()["occurrence_index"] is None
+    next_month = await client.get(
+        f"/api/app/tasks/{monthly['id']}",
+        headers=user.headers,
+        params={"on": "2026-03-31"},
     )
-    assert next_month["scheduled_on"] == date(2026, 3, 31).isoformat()
+    assert next_month.json()["occurrence_index"] == 2
+    third_month = await client.get(
+        f"/api/app/tasks/{monthly['id']}",
+        headers=user.headers,
+        params={"on": "2026-05-31"},
+    )
+    assert third_month.json()["occurrence_index"] == 3
+
+    monthly_limited = await _create_task(
+        client,
+        user.headers,
+        scheduled_on="2026-01-31",
+        repeat_kind="monthly",
+        repeat_end="after_count",
+        repeat_count=3,
+    )
+    last_allowed = await client.get(
+        f"/api/app/tasks/{monthly_limited['id']}",
+        headers=user.headers,
+        params={"on": "2026-05-31"},
+    )
+    assert last_allowed.json()["occurrence_index"] == 3
+    after_limit = await client.get(
+        f"/api/app/tasks/{monthly_limited['id']}",
+        headers=user.headers,
+        params={"on": "2026-06-30"},
+    )
+    assert after_limit.json()["occurrence_index"] is None
 
     ends_today = await _create_task(
         client,
         user.headers,
-        scheduled_on=date(2026, 1, 1).isoformat(),
+        scheduled_on="2026-01-01",
         repeat_kind="daily",
         repeat_end="on_date",
         repeat_end_on="2026-01-01",
     )
-    await client.patch(
-        f"/api/app/tasks/{ends_today['id']}", headers=user.headers, json={"done": True}
-    )
-    assert not any(
-        item["series_id"] == ends_today["series_id"]
-        and item["occurrence_index"] == 2
-        for item in await _list_tasks(client, user.headers)
-    )
-
-    no_date = await client.post(
-        "/api/app/tasks",
+    ended = await client.get(
+        f"/api/app/tasks/{ends_today['id']}",
         headers=user.headers,
-        json={"title": "No start", "repeat_kind": "daily"},
+        params={"on": "2026-01-02"},
     )
-    assert no_date.status_code == 422
-
-    invalid_end = await client.post(
-        "/api/app/tasks",
-        headers=user.headers,
-        json={
-            "title": "Bad end",
-            "scheduled_on": "2026-02-02",
-            "repeat_kind": "daily",
-            "repeat_end": "on_date",
-            "repeat_end_on": "2026-02-01",
-        },
-    )
-    assert invalid_end.status_code == 422
+    assert ended.json()["occurrence_index"] is None
 
 
-async def test_editing_occurrence_scope_and_stopping_series(
+async def test_editing_and_stopping_recurring_series(
     client: httpx.AsyncClient, user: TaskTestUser
 ) -> None:
     start = date(2026, 3, 2)
@@ -779,11 +822,12 @@ async def test_editing_occurrence_scope_and_stopping_series(
         scheduled_on=start.isoformat(),
         repeat_kind="daily",
     )
-    await client.patch(
-        f"/api/app/tasks/{first['id']}", headers=user.headers, json={"done": True}
+    second = await client.get(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        params={"on": "2026-03-03"},
     )
-    tasks = await _list_tasks(client, user.headers)
-    second = next(item for item in tasks if item["occurrence_index"] == 2)
+    assert second.json()["occurrence_index"] == 2
 
     renamed = await client.patch(
         f"/api/app/tasks/{first['id']}",
@@ -791,49 +835,35 @@ async def test_editing_occurrence_scope_and_stopping_series(
         json={"title": "Renamed series", "scope": "future"},
     )
     assert renamed.status_code == 200, renamed.text
-    tasks = await _list_tasks(client, user.headers)
-    pending = next(item for item in tasks if item["occurrence_index"] == 2)
-    assert pending["title"] == "Renamed series"
-    assert pending["id"] != second["id"]
+    assert renamed.json()["id"] == first["id"]
+    assert renamed.json()["title"] == "Renamed series"
 
-    only_first = await client.patch(
+    moved = await client.patch(
         f"/api/app/tasks/{first['id']}",
         headers=user.headers,
-        json={"title": "Only this one", "scope": "this"},
-    )
-    assert only_first.status_code == 200
-    tasks = await _list_tasks(client, user.headers)
-    assert next(item for item in tasks if item["occurrence_index"] == 2)["title"] == (
-        "Renamed series"
-    )
-
-    # 改重复规则会重锚到当前 occurrence，并从新日期起算下一次。
-    moved = await client.patch(
-        f"/api/app/tasks/{pending['id']}",
-        headers=user.headers,
-        json={"repeat_kind": "weekly", "repeat_end": "never"},
+        json={"repeat_kind": "weekly", "repeat_end": "never", "on": "2026-03-03"},
     )
     assert moved.status_code == 200, moved.text
-    await client.patch(
-        f"/api/app/tasks/{pending['id']}", headers=user.headers, json={"done": True}
+    assert moved.json()["series_start_on"] == "2026-03-03"
+    assert moved.json()["occurrence_index"] == 1
+    next_week = await client.get(
+        f"/api/app/tasks/{first['id']}",
+        headers=user.headers,
+        params={"on": "2026-03-10"},
     )
-    tasks = await _list_tasks(client, user.headers)
-    third = next(item for item in tasks if item["occurrence_index"] == 3)
-    assert third["scheduled_on"] == (start + timedelta(days=8)).isoformat()
+    assert next_week.json()["occurrence_index"] == 2
 
     stopped = await client.patch(
         f"/api/app/tasks/{first['id']}",
         headers=user.headers,
-        json={"repeat_kind": "never"},
+        json={"repeat_kind": "never", "on": "2026-03-10"},
     )
     assert stopped.status_code == 200, stopped.text
     assert stopped.json()["series_id"] is None
+    assert stopped.json()["scheduled_on"] == "2026-03-10"
     remaining = await _list_tasks(client, user.headers)
-    # 停止系列会删掉还没完成的第三次；已完成的第二次保留历史。
-    assert [item["occurrence_index"] for item in remaining if item["series_id"] is not None] == [
-        second["occurrence_index"]
-    ]
-    assert stopped.json()["repeat_kind"] == "never"
+    assert [item["id"] for item in remaining] == [first["id"]]
+    assert remaining[0]["repeat_kind"] == "never"
 
 
 async def test_ordinary_task_can_be_turned_into_recurring_series(
@@ -846,7 +876,7 @@ async def test_ordinary_task_can_be_turned_into_recurring_series(
     recurring = await client.patch(
         f"/api/app/tasks/{task['id']}",
         headers=user.headers,
-        json={"repeat_kind": "daily"},
+        json={"repeat_kind": "daily", "on": start.isoformat()},
     )
     assert recurring.status_code == 200, recurring.text
     body = recurring.json()
@@ -855,15 +885,16 @@ async def test_ordinary_task_can_be_turned_into_recurring_series(
     assert body["occurrence_on"] == start.isoformat()
 
     await client.patch(
-        f"/api/app/tasks/{task['id']}", headers=user.headers, json={"done": True}
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"done": True, "on": start.isoformat()},
     )
     tasks = await _list_tasks(client, user.headers)
-    assert next(item for item in tasks if item["occurrence_index"] == 2)[
-        "scheduled_on"
-    ] == (start + timedelta(days=1)).isoformat()
+    assert len(tasks) == 1
+    assert tasks[0]["id"] == task["id"]
 
 
-async def test_deleting_recurring_occurrence_or_future(
+async def test_deleting_recurring_task_deletes_the_series(
     client: httpx.AsyncClient, user: TaskTestUser
 ) -> None:
     start = date(2026, 5, 4)
@@ -875,23 +906,58 @@ async def test_deleting_recurring_occurrence_or_future(
     )
     deleted = await client.delete(f"/api/app/tasks/{first['id']}", headers=user.headers)
     assert deleted.status_code == 204
-    tasks = await _list_tasks(client, user.headers)
-    assert len(tasks) == 1
-    assert tasks[0]["occurrence_index"] == 2
-
-    await client.patch(
-        f"/api/app/tasks/{tasks[0]['id']}", headers=user.headers, json={"done": True}
-    )
-    tasks = await _list_tasks(client, user.headers)
-    assert len(tasks) == 2
-
-    stopped = await client.delete(
-        f"/api/app/tasks/{tasks[0]['id']}",
-        headers=user.headers,
-        params={"scope": "future"},
-    )
-    assert stopped.status_code == 204
     assert await _list_tasks(client, user.headers) == []
+
+
+async def test_recurring_completion_updates_project_progress(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    project = await _create_project(client, user.headers)
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    task = await _create_task(
+        client,
+        user.headers,
+        project_id=project["id"],
+        scheduled_on=today.isoformat(),
+        repeat_kind="daily",
+    )
+    stats = await client.get("/api/app/projects", headers=user.headers)
+    assert stats.json()["items"][0]["task_count"] == 1
+    assert stats.json()["items"][0]["done_count"] == 0
+
+    completed = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"done": True, "on": today.isoformat()},
+    )
+    assert completed.status_code == 200, completed.text
+    stats = await client.get("/api/app/projects", headers=user.headers)
+    assert stats.json()["items"][0]["task_count"] == 1
+    assert stats.json()["items"][0]["done_count"] == 1
+
+
+async def test_recurring_completion_rejects_non_occurrence_and_future_dates(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    task = await _create_task(
+        client,
+        user.headers,
+        scheduled_on="2026-01-09",
+        repeat_kind="weekly",
+    )
+    invalid_day = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"done": True, "on": "2026-01-12"},
+    )
+    assert invalid_day.status_code == 422
+    future = (date.today() + timedelta(days=1)).isoformat()
+    future_day = await client.patch(
+        f"/api/app/tasks/{task['id']}",
+        headers=user.headers,
+        json={"done": True, "on": future},
+    )
+    assert future_day.status_code == 422
 
 
 async def test_requires_authentication(client: httpx.AsyncClient) -> None:
@@ -910,9 +976,7 @@ async def test_free_plan_limits_active_reminders(
     async def _configured_limit(session: object) -> free_limits_settings.FreeLimitsSettings:
         return free_limits_settings.FreeLimitsSettings(active_reminder_limit=3)
 
-    monkeypatch.setattr(
-        free_limits_settings, "get_free_limits_settings", _configured_limit
-    )
+    monkeypatch.setattr(free_limits_settings, "get_free_limits_settings", _configured_limit)
 
     tomorrow = (datetime.now(UTC) + timedelta(days=1)).date().isoformat()
     for index in range(3):
@@ -956,6 +1020,97 @@ async def test_free_plan_limits_active_reminders(
         reminder="at_time",
     )
     assert created["remind_at"] is not None
+
+
+async def test_free_plan_counts_recurring_series_toward_daily_limit(
+    client: httpx.AsyncClient,
+    user: TaskTestUser,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import free_limits_settings
+
+    async def _configured_limit(session: object) -> free_limits_settings.FreeLimitsSettings:
+        return free_limits_settings.FreeLimitsSettings(active_reminder_limit=1)
+
+    monkeypatch.setattr(free_limits_settings, "get_free_limits_settings", _configured_limit)
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    await _create_task(
+        client,
+        user.headers,
+        title="每日提醒",
+        scheduled_on=tomorrow,
+        scheduled_time="10:00",
+        reminder="at_time",
+        repeat_kind="daily",
+    )
+    blocked = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "超额提醒",
+            "scheduled_on": tomorrow,
+            "scheduled_time": "10:00",
+            "reminder": "at_time",
+        },
+    )
+    assert blocked.status_code == 403, blocked.text
+    assert blocked.json()["detail"]["code"] == "reminder_limit_reached"
+
+
+async def test_free_plan_checks_later_recurring_reminder_days(
+    client: httpx.AsyncClient,
+    user: TaskTestUser,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import free_limits_settings
+
+    async def _configured_limit(session: object) -> free_limits_settings.FreeLimitsSettings:
+        return free_limits_settings.FreeLimitsSettings(active_reminder_limit=1)
+
+    monkeypatch.setattr(free_limits_settings, "get_free_limits_settings", _configured_limit)
+    tomorrow = date.today() + timedelta(days=1)
+    occupied_day = tomorrow + timedelta(days=1)
+    await _create_task(
+        client,
+        user.headers,
+        title="后日提醒",
+        scheduled_on=occupied_day.isoformat(),
+        scheduled_time="10:00",
+        reminder="at_time",
+    )
+    blocked = await client.post(
+        "/api/app/tasks",
+        headers=user.headers,
+        json={
+            "title": "后日开始的每日重复",
+            "scheduled_on": occupied_day.isoformat(),
+            "scheduled_time": "10:00",
+            "reminder": "at_time",
+            "repeat_kind": "daily",
+        },
+    )
+    assert blocked.status_code == 403, blocked.text
+    assert blocked.json()["detail"]["day"] == occupied_day.isoformat()
+
+
+async def test_recurring_metadata_can_be_edited_on_non_occurrence(
+    client: httpx.AsyncClient, user: TaskTestUser
+) -> None:
+    recurring = await _create_task(
+        client,
+        user.headers,
+        title="仅周一重复",
+        scheduled_on="2026-11-23",
+        repeat_kind="custom",
+        repeat_weekdays=[1],
+    )
+    response = await client.patch(
+        f"/api/app/tasks/{recurring['id']}",
+        headers=user.headers,
+        json={"title": "改标题", "done": False, "on": "2026-11-28"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["title"] == "改标题"
 
 
 async def test_span_task_appears_on_each_day_with_daily_reminders(
@@ -1041,9 +1196,7 @@ async def test_span_days_consume_free_reminder_slots(
     async def _small_limit(session: object) -> free_limits_settings.FreeLimitsSettings:
         return free_limits_settings.FreeLimitsSettings(active_reminder_limit=3)
 
-    monkeypatch.setattr(
-        free_limits_settings, "get_free_limits_settings", _small_limit
-    )
+    monkeypatch.setattr(free_limits_settings, "get_free_limits_settings", _small_limit)
 
     start = date.today() + timedelta(days=1)
     span = await _create_task(
@@ -1230,9 +1383,7 @@ async def test_top3_replaces_membership_and_orders(
     assert all(item["top3_on"] is None for item in tasks)
 
 
-async def test_top3_rejects_more_than_three(
-    client: httpx.AsyncClient, user: TaskTestUser
-) -> None:
+async def test_top3_rejects_more_than_three(client: httpx.AsyncClient, user: TaskTestUser) -> None:
     today = date.today()
     ids = []
     for index in range(4):
@@ -1279,9 +1430,7 @@ async def test_top3_keeps_overdue_schedule_and_advances_future_task(
     assert items[future["id"]]["scheduled_on"] == today.isoformat()
 
 
-async def test_top3_rejects_completed_task(
-    client: httpx.AsyncClient, user: TaskTestUser
-) -> None:
+async def test_top3_rejects_completed_task(client: httpx.AsyncClient, user: TaskTestUser) -> None:
     today = date.today()
     task = await _create_task(
         client, user.headers, today_group="later", scheduled_on=today.isoformat()
